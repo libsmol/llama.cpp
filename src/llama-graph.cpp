@@ -26,6 +26,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 
 // dedup helpers
@@ -1636,6 +1637,7 @@ void llm_graph_result::reset() {
     t_candidates.clear();
     t_sampling_all.clear();
     t_moe_ids.clear();
+    moe_direct.clear();
 
     params = {};
 
@@ -1989,7 +1991,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     // the experts in the MoE cache are selected by their slots
     ggml_tensor * res = slots == nullptr ?
         ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
-        ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots,
+        ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w) : moe_cache->get_host_experts(w), cur_mm, slots,
             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
 
@@ -4756,10 +4758,81 @@ void llm_graph_context::build_h_nextn_dev() const {
     res->add_input(std::move(inp));
 }
 
+// Orders the nodes [n0, n_nodes) of gf by their depth in that range, keeping the order within a depth: chains of small ops
+// that were built one after the other (one per sampled row) then run side by side, and a backend that dispatches in graph
+// order waits once per depth instead of once per op. The depth of a node exceeds those of its sources in the range; a node
+// that writes into the memory of another tensor (a non-view op with view_src) comes after every earlier node that touches
+// that memory, and later nodes that touch it come after the write.
+static void graph_order_by_depth(ggml_cgraph * gf, int n0) {
+    ggml_tensor ** nodes = ggml_graph_nodes(gf);
+    const int n = ggml_graph_n_nodes(gf);
+    if (n - n0 < 2) {
+        return;
+    }
+
+    auto const root = [](const ggml_tensor * t) {
+        return t->view_src ? t->view_src : t;
+    };
+    auto const is_view = [](const ggml_tensor * t) {
+        return t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE;
+    };
+
+    std::unordered_map<const ggml_tensor *, int> depth;      // node -> depth
+    std::unordered_map<const ggml_tensor *, int> touched;    // memory root -> deepest node touching it
+    std::unordered_map<const ggml_tensor *, int> written;    // memory root -> depth of the last write into it
+    std::vector<const ggml_tensor *> roots;
+
+    for (int i = n0; i < n; ++i) {
+        const ggml_tensor * t = nodes[i];
+        int d = 0;
+        roots.clear();
+        roots.push_back(root(t));
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = t->src[s];
+            if (src == nullptr) {
+                continue;
+            }
+            const auto it = depth.find(src);
+            if (it != depth.end()) {
+                d = std::max(d, it->second + 1);
+            }
+            roots.push_back(root(src));
+        }
+        for (const ggml_tensor * r : roots) {
+            const auto it = written.find(r);
+            if (it != written.end()) {
+                d = std::max(d, it->second + 1);
+            }
+        }
+        const bool writes_into = t->view_src != nullptr && !is_view(t);
+        if (writes_into) {
+            const auto it = touched.find(root(t));
+            if (it != touched.end()) {
+                d = std::max(d, it->second + 1);
+            }
+        }
+        depth[t] = d;
+        for (const ggml_tensor * r : roots) {
+            auto & m = touched[r];
+            m = std::max(m, d);
+        }
+        if (writes_into) {
+            written[root(t)] = d;
+        }
+    }
+
+    std::stable_sort(nodes + n0, nodes + n, [&](const ggml_tensor * a, const ggml_tensor * b) {
+        return depth.at(a) < depth.at(b);
+    });
+}
+
 void llm_graph_context::build_sampling() const {
     if (samplers.empty() || !res->t_logits) {
         return;
     }
+
+    // the chains below are independent: interleave them (graph_order_by_depth)
+    const int n_nodes_model = ggml_graph_n_nodes(gf);
 
     std::array<ggml_tensor *, 2> outs;
     outs[0] = res->t_logits;
@@ -4856,6 +4929,8 @@ void llm_graph_context::build_sampling() const {
             }
         }
     }
+
+    graph_order_by_depth(gf, n_nodes_model);
 
     // TODO: Call backend_accept after all samplers have been applied.
     /*

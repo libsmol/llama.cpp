@@ -77,6 +77,7 @@ typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
 #include <map>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <shared_mutex>
 #include <mutex>
 #include <future>
@@ -232,18 +233,25 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 #define VK_LOG_DEBUG(msg) ((void) 0)
 #endif // GGML_VULKAN_DEBUG
 
-#define MAX_PARAMETER_COUNT 12
+// bindings of a pipeline (the shared descriptor set layout): 17 for the fused gated delta net scan
+#define MAX_PARAMETER_COUNT 17
 
 // binding of the IQ1/IQ2/IQ3 grid tables (see vk_iq_grids), after the regular parameters.
 // It is written once per descriptor set and never changes.
 #define IQ_GRID_BINDING MAX_PARAMETER_COUNT
+// (types.glsl defines the same binding for the shaders)
+static_assert(IQ_GRID_BINDING == 17, "IQ_GRID_BINDING must match its definition in vulkan-shaders/types.glsl");
 
 // bindings in the descriptor set layout shared by all pipelines
 #define NUM_DESCRIPTOR_BINDINGS (MAX_PARAMETER_COUNT + 1)
 
-#define MAX_FUSED_ADDS (MAX_PARAMETER_COUNT - 3)
+// multi_add.comp binds up to 9 + 2 sources, the destination and the rms partials: 12
+#define MAX_FUSED_ADDS 9
+#define MULTI_ADD_PARAMETER_COUNT (MAX_FUSED_ADDS + 3)
 
 #define GGML_VK_GDN_CM_V 64u
+// mul_mmv_rdna4 for few rows: waves per 16 rows splitting K
+#define GGML_VK_MMV_RDNA4_KW 16u
 #define GGML_VK_GDN_CM2_V 32u
 #define GGML_VK_GDN_CM_D 128u
 #define GGML_VK_GDN_CM_PAD 8u
@@ -598,6 +606,8 @@ static constexpr std::initializer_list<std::array<int, 3>> topk_qsa_edges {
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_mul_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL };
 
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_pattern     { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD };
+// the residual add and the next norm (ggml_vk_can_fuse_add_rms_norm_mul): kept together by the graph optimizer
+static constexpr std::initializer_list<ggml_op> add_rms_norm_mul_pattern     { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
 
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_rope_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
 
@@ -607,6 +617,24 @@ static constexpr std::initializer_list<ggml_op> rope_view_set_rows_pattern { GGM
 
 // scale_out*sigmoid(scale_in*x) as the hc_post weights (qwen4exp hc_combine)
 static constexpr std::initializer_list<ggml_op> hc_post_gate_pattern { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
+// silu(scale * the first rows of a mat-vec result) (qwen4exp hc_mix: the low-rank rows of hc_down_inject)
+static constexpr std::initializer_list<ggml_op> mm_scale_silu_pattern { GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_SCALE, GGML_OP_UNARY };
+
+// DSV4_HC_PRE(x, permute(reshape(mul_mat(hc_up, lo)))): the hc_mix gate of qwen4exp with interleaved rows
+static constexpr std::initializer_list<ggml_op> mm_hcpre_pattern { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_PERMUTE, GGML_OP_DSV4_HC_PRE };
+
+static constexpr std::initializer_list<std::array<int, 3>> mm_hcpre_edges {
+    { 1, 0, 0 }, // reshape->src[0] == mul_mat
+    { 2, 0, 1 }, // permute->src[0] == reshape
+    { 3, 1, 2 }, // hc_pre->src[1]  == permute
+};
+
+static constexpr std::initializer_list<std::array<int, 3>> mm_scale_silu_edges {
+    { 1, 0, 0 }, // view->src[0]  == mul_mat
+    { 2, 0, 1 }, // scale->src[0] == view
+    { 3, 0, 2 }, // silu->src[0]  == scale
+};
 
 static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
     { 1, 0, 0 }, // sigmoid->src[0] == scale
@@ -885,6 +913,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    // RDNA4: the k-quant MUL_MAT_ID mat-vec in one wave32 for rows of fewer than 4 superblocks (16 threads per
+    // superblock: a wave64 workgroup leaves half of its threads idle at K = 512)
+    vk_pipeline pipeline_dequant_mul_mat_vec_id_f32_w32[GGML_TYPE_COUNT];
 
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
@@ -918,6 +949,7 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_concat_i8, pipeline_concat_i16, pipeline_concat_i32, pipeline_concat_i64;
     vk_pipeline pipeline_concat_transpose_i8, pipeline_concat_transpose_i16, pipeline_concat_transpose_i32;
+    vk_pipeline pipeline_concat_t_i32;
     vk_pipeline pipeline_upscale_nearest_f32, pipeline_upscale_bilinear_f32, pipeline_upscale_bicubic_f32, pipeline_upscale_bilinear_antialias_f32;
     // [src/dst 0=fp32,1=fp16,2=bf16]
     vk_pipeline pipeline_scale[3];
@@ -1000,6 +1032,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_argsort_large_f32[num_argsort_pipelines];
     vk_pipeline pipeline_topk_f32[num_topk_pipelines];
     vk_pipeline pipeline_topk_radix_f32;
+    vk_pipeline pipeline_topk_wide_f32;   // topk_nary_wide.comp: 4 values per invocation, for a large k
     vk_pipeline pipeline_topk_radix_qsa; // qwen4 QSA indexer fusion (f16 mask)
     vk_pipeline pipeline_sum_rows_f32;
     vk_pipeline pipeline_sum_rows_short_f32;
@@ -1021,6 +1054,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
+    vk_pipeline pipeline_reduce_long[2][2];  // SUM / ARGMAX of a few long rows, by mode and pass
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
     vk_pipeline pipeline_im2col_3d_f32, pipeline_im2col_3d_f32_f16;
@@ -1041,6 +1075,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_rwkv_wkv7_f32;
     vk_pipeline pipeline_gated_linear_attn_f32;
     vk_pipeline pipeline_lightning_indexer_f32[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_lightning_indexer_gather_f32[GGML_TYPE_COUNT];   // (needs subgroup shuffles)
+    // RDNA4: the indexer of many tokens on WMMA, f32 and f16 keys (lightning_indexer_wmma.comp)
+    vk_pipeline pipeline_lightning_indexer_wmma[2];
     // [size_idx][kda][replay] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
     vk_pipeline pipeline_gated_delta_net[4][2][2];
     vk_pipeline pipeline_gated_delta_net_cm[2];
@@ -1073,6 +1110,44 @@ struct vk_device_struct {
     std::map<vk_fa_pipeline_state, vk_pipeline> pipeline_flash_attn_f32_f16;
 
     std::map<std::pair<uint32_t, uint32_t>, vk_pipeline> pipeline_fa_mask_opt;
+    // RDNA4 prefill / verification flash attention (flash_attn_pf_rdna4.comp), keyed by
+    // G | QB << 8 | SPLIT << 16 | (head size / 64) << 20 | q8_0 K/V << 24, and the reduce of its KV splits
+    std::map<uint32_t, vk_pipeline> pipeline_fa_pf_rdna4;
+    vk_pipeline pipeline_fa_pf_rdna4_reduce;
+    // flash_attn_dec_rdna4.comp, key: row tiles | (head size / 64) << 8
+    std::map<uint32_t, vk_pipeline> pipeline_fa_dec_rdna4;
+    // RDNA4 prefill GEMM (mul_mm_rdna4.comp) and its split-K reduce
+    vk_pipeline pipeline_mm_rdna4_q4_k, pipeline_mm_rdna4_q5_k, pipeline_mm_rdna4_q6_k, pipeline_mm_rdna4_iq4_xs,
+                pipeline_mm_rdna4_iq4_nl, pipeline_mm_rdna4_q8_0, pipeline_mm_rdna4_q3_k, pipeline_mm_rdna4_iq3_s,
+                pipeline_mm_rdna4_bf16;
+    vk_pipeline pipeline_mm_rdna4_reduce;
+    // the same for MUL_MAT_ID (MMID)
+    vk_pipeline pipeline_mm_rdna4_id_q4_k, pipeline_mm_rdna4_id_q5_k, pipeline_mm_rdna4_id_q6_k, pipeline_mm_rdna4_id_iq4_xs,
+                pipeline_mm_rdna4_id_iq4_nl, pipeline_mm_rdna4_id_q8_0, pipeline_mm_rdna4_id_q3_k, pipeline_mm_rdna4_id_iq3_s;
+    // the hc_mix gate matmul with DSV4_HC_PRE in its store (HC_PRE), by type of A
+    std::map<ggml_type, vk_pipeline> pipeline_mm_rdna4_hcpre;
+    // with row tiles of 128 (BN128)
+    vk_pipeline pipeline_mm_rdna4_id128_q4_k, pipeline_mm_rdna4_id128_q5_k, pipeline_mm_rdna4_id128_q6_k, pipeline_mm_rdna4_id128_iq4_xs,
+                pipeline_mm_rdna4_id128_iq4_nl, pipeline_mm_rdna4_id128_q8_0, pipeline_mm_rdna4_id128_q3_k, pipeline_mm_rdna4_id128_iq3_s;
+    std::array<vk_pipeline, 3> pipeline_add_rms_norm_mul_f32;   // by rms_norm block size
+    // the same, also writing the f16 B operand of mul_mmv_rdna4 (rms_norm: by block size)
+    std::array<vk_pipeline, 3> pipeline_add_rms_norm_mul_f16out_f32;
+    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_f16out_f32;
+    vk_pipeline pipeline_swiglu_to_f16;
+    vk_pipeline pipeline_mul_to_f16;
+    // f32 -> the f16 B operand of the RDNA4 GEMMs, with a power-of-two scale per row against f16 overflow
+    vk_pipeline pipeline_b_to_f16_rowscale;
+    vk_pipeline pipeline_dflash_conv_f32;
+    vk_pipeline pipeline_moe_fetch;
+    vk_pipeline pipeline_range_mask_f16;
+    vk_pipeline pipeline_range_mask_f32;
+    // rms_norm_fused.comp: [mode: RMS_NORM+SCALE, RMS_NORM+MUL+MUL, RMS_NORM+MUL+MUL by silu(z)][rms_norm block size]
+    std::array<vk_pipeline, 3> pipeline_rms_norm_fused[3];
+    vk_pipeline pipeline_mmv_rdna4_q2_k, pipeline_mmv_rdna4_q4_k, pipeline_mmv_rdna4_q5_k, pipeline_mmv_rdna4_q6_k, pipeline_mmv_rdna4_iq4_xs,
+                pipeline_mmv_rdna4_iq4_nl, pipeline_mmv_rdna4_q8_0, pipeline_mmv_rdna4_bf16;
+    // the same with GGML_VK_MMV_RDNA4_KW waves per 16 rows splitting K (no split-K reduce dispatch), for few rows
+    vk_pipeline pipeline_mmv_rdna4_kw_q2_k, pipeline_mmv_rdna4_kw_q4_k, pipeline_mmv_rdna4_kw_q5_k, pipeline_mmv_rdna4_kw_q6_k,
+                pipeline_mmv_rdna4_kw_iq4_xs, pipeline_mmv_rdna4_kw_iq4_nl, pipeline_mmv_rdna4_kw_q8_0, pipeline_mmv_rdna4_kw_bf16;
 
     vk_pipeline pipeline_fa_sparse_compact;
     vk_pipeline pipeline_fa_sparse_compact_subgroup;
@@ -1201,6 +1276,7 @@ typedef std::vector<vk_submission> vk_sequence;
 
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
+#define MAT_VEC_FUSION_FLAGS_SCALE_SILU 0x80
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
 
 struct vk_staging_memcpy {
@@ -1247,9 +1323,26 @@ struct vk_context_struct {
     std::vector<std::string> debug_labels;
 
     vk_command_pool * p {};
+
+    // a transfer command (copy / fill) was recorded since the last barrier, or the command buffer is new and earlier
+    // ones in the queue may hold some: the next barrier then also waits for the transfer stage. Transfer commands are
+    // recorded through ggml_vk_cmd_copy_buffer / ggml_vk_cmd_fill_buffer, which set it.
+    bool transfer_unsynced = true;
 };
 
 typedef std::shared_ptr<vk_context_struct> vk_context;
+
+static inline void ggml_vk_cmd_copy_buffer(const vk_context & subctx, vk::Buffer src, vk::Buffer dst,
+                                           vk::ArrayProxy<const vk::BufferCopy> const & regions) {
+    subctx->s->buffer->buf.copyBuffer(src, dst, regions);
+    subctx->transfer_unsynced = true;
+}
+
+static inline void ggml_vk_cmd_fill_buffer(const vk_context & subctx, vk::Buffer dst, vk::DeviceSize offset, vk::DeviceSize size,
+                                           uint32_t data) {
+    subctx->s->buffer->buf.fillBuffer(dst, offset, size, data);
+    subctx->transfer_unsynced = true;
+}
 
 typedef std::weak_ptr<vk_context_struct> vk_context_ref;
 
@@ -1369,9 +1462,70 @@ struct ggml_backend_vk_context {
     const ggml_tensor * prealloc_y_last_tensor_used {};
     // True when the K dimension in prealloc_y is padded.
     bool prealloc_y_last_k_padded {};
+    // the rows the f16 B of mul_mm_rdna4 / mul_mmv_rdna4 is laid out for (ggml_vk_rdna4_b_scale_off)
+    uint32_t prealloc_y_last_rows_alloc {};
 
     // Track which nodes have been used since the last sync, and whether they were written to
     std::vector<const ggml_tensor *> unsynced_nodes_written;
+
+    // GATED_DELTA_NET with parts of its layer done in its dispatch (ggml_vk_find_gdn_fusions); the absorbed nodes are skipped
+    struct vk_gdn_fusion {
+        const ggml_tensor * state_cpy = nullptr;            // CPY of the final state into the recurrent cache
+        const ggml_tensor * store[4]  = {};                 // replay: CPYs of the first tokens' k, v, gate, beta to the pending rows
+        const ggml_tensor * g_raw = nullptr, * b_raw = nullptr, * dt = nullptr, * a = nullptr;   // gates: the raw inputs
+    };
+    std::unordered_map<const ggml_tensor *, vk_gdn_fusion> gdn_fusions;
+    // SSM_CONV reading the source of its CONT(TRANSPOSE(x)) input strided, the CONT skipped (ggml_vk_find_conv_transposes)
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> conv_transposes;
+    // LIGHTNING_INDEXER nodes reading the keys of their GET_ROWS(cache, cells) input in the cache, the GET_ROWS skipped
+    // (ggml_vk_find_indexer_gathers): value the GET_ROWS
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> indexer_gathers;
+    // nodes that a fused dispatch at another node does (gdn_fusions, conv_transposes, indexer_gathers, ggml_vk_find_norm_silu): skipped
+    std::unordered_set<const ggml_tensor *> fused_skip;
+    // SWIGLU nodes writing the f16 B operand of the following mul_mm_rdna4 into prealloc_y;
+    // value: whether the f32 result is written too
+    std::unordered_map<const ggml_tensor *, bool> glu_to_f16;
+    // ... whose consumer is a mul_mmv_rdna4 matmul (always writing the f32 result): its B (glu or a reshape of it)
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> glu_to_f16_b;
+    // the last node of an RMS_NORM + MUL / ADD + RMS_NORM + MUL whose next compute node is a mul_mmv_rdna4 matmul
+    // reading its result (ggml_vk_find_norm_to_f16): it also writes the matmul's f16 B operand into prealloc_y
+    std::unordered_set<const ggml_tensor *> norm_to_f16;
+    // RMS_NORM nodes done with MUL(w) and the MUL by silu(z) in one dispatch (ggml_vk_find_norm_silu): the nodes after the
+    // RMS_NORM up to that MUL (views between), the MUL, z; the SILU is in fused_skip
+    struct vk_norm_silu {
+        int                 n_extra;
+        const ggml_tensor * out;
+        const ggml_tensor * z;
+    };
+    std::unordered_map<const ggml_tensor *, vk_norm_silu> norm_silu;
+    // The graph analyses above (fusions, skipped nodes, f16 B producers) depend on the graph and its allocation only:
+    // a graph evaluated again, by ggml_cgraph::uid (ggml_backend_sched gives a split a new one whenever it splits or
+    // allocates), reuses them. analysis_uid is that of the analyses above (0: none), analyses keep those of a few others.
+    struct vk_graph_analyses {
+        uint64_t uid  = 0;
+        uint64_t used = 0;
+        decltype(gdn_fusions)     gdn;
+        decltype(conv_transposes) conv;
+        decltype(indexer_gathers) igath;
+        decltype(fused_skip)      skip;
+        decltype(glu_to_f16)      glu;
+        decltype(glu_to_f16_b)    glu_b;
+        decltype(norm_to_f16)     norm;
+        decltype(norm_silu)       nsilu;
+        void swap_with(ggml_backend_vk_context & c) {
+            std::swap(gdn, c.gdn_fusions);
+            std::swap(conv, c.conv_transposes);
+            std::swap(igath, c.indexer_gathers);
+            std::swap(skip, c.fused_skip);
+            std::swap(glu, c.glu_to_f16);
+            std::swap(glu_b, c.glu_to_f16_b);
+            std::swap(norm, c.norm_to_f16);
+            std::swap(nsilu, c.norm_silu);
+        }
+    };
+    uint64_t analysis_uid = 0;
+    uint64_t analysis_clock = 0;
+    std::array<vk_graph_analyses, 4> analyses;
     std::vector<const ggml_tensor *> unsynced_nodes_read;
     // Track which prealloc buffers have pending reads that need to be synchronized.
     // These are checked before writing to the buffer (and call ggml_vk_sync_buffers if set),
@@ -1409,6 +1563,16 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    // MUL_MAT + VIEW + SCALE + SILU as one mat-vec (mm_scale_silu_pattern)
+    bool fused_mm_scale_silu {};
+    // MUL_MAT + RESHAPE + PERMUTE + DSV4_HC_PRE: the DSV4_HC_PRE node (ggml_vk_can_fuse_mm_hcpre), else nullptr
+    const ggml_tensor * fused_mm_hcpre {};
+    // residual ADD + RMS_NORM + MUL in one dispatch (add_rms_norm_mul.comp)
+    bool fused_add_rms_norm_mul {};
+    // ... in two dispatches: the output may overlap the inputs of the add
+    bool fused_add_rms_norm_mul_split {};
+    // rms_norm_fused.comp: 1 = RMS_NORM + SCALE, 2 = RMS_NORM + MUL + MUL
+    int fused_rms_norm_ext {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

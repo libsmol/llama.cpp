@@ -489,7 +489,7 @@ static void ggml_vk_buffer_write_nc_async(ggml_backend_vk_context * ctx, vk_cont
         }
 
         ggml_vk_sync_buffers(ctx, subctx);
-        subctx->s->buffer->buf.copyBuffer(buf->buffer, dst->buffer, slices);
+        ggml_vk_cmd_copy_buffer(subctx, buf->buffer, dst->buffer, slices);
         return;
     }
 
@@ -501,10 +501,8 @@ static void ggml_vk_buffer_write_nc_async(ggml_backend_vk_context * ctx, vk_cont
     vk_buffer& staging = ctx->device->sync_staging;
     const uint64_t copy_size = ts*ne/bs;
     ggml_vk_ensure_sync_staging_buffer(ctx->device, copy_size);
-    VkBufferCopy buf_copy{ 0, offset, copy_size };
-
     ggml_vk_sync_buffers(ctx, subctx);
-    vkCmdCopyBuffer(subctx->s->buffer->buf, (VkBuffer)staging->buffer, (VkBuffer)dst->buffer, 1, &buf_copy);
+    ggml_vk_cmd_copy_buffer(subctx, staging->buffer, dst->buffer, vk::BufferCopy{ 0, offset, copy_size });
 
     for (uint64_t i3 = 0; i3 < ne3; i3++) {
         for (uint64_t i2 = 0; i2 < ne2; i2++) {
@@ -553,7 +551,7 @@ bool ggml_vk_buffer_write_2d_async(vk_context subctx, vk_buffer& dst, size_t off
         }
 
         ggml_vk_sync_buffers(nullptr, subctx);
-        subctx->s->buffer->buf.copyBuffer(buf->buffer, dst->buffer, slices);
+        ggml_vk_cmd_copy_buffer(subctx, buf->buffer, dst->buffer, slices);
         return true;
     }
     VK_LOG_DEBUG("STAGING");
@@ -584,7 +582,7 @@ bool ggml_vk_buffer_write_2d_async(vk_context subctx, vk_buffer& dst, size_t off
     }
 
     ggml_vk_sync_buffers(nullptr, subctx);
-    subctx->s->buffer->buf.copyBuffer(staging_buffer->buffer, dst->buffer, slices);
+    ggml_vk_cmd_copy_buffer(subctx, staging_buffer->buffer, dst->buffer, slices);
 
     if (width == spitch) {
         deferred_memcpy((uint8_t *)staging_buffer->ptr, src, staging_size, &subctx->in_memcpys);
@@ -660,7 +658,7 @@ bool ggml_vk_buffer_read_2d_async(vk_context subctx, vk_buffer& src, size_t offs
     if (buf != nullptr) {
         // Memory is pinned, use as staging buffer
         ggml_vk_sync_buffers(nullptr, subctx);
-        subctx->s->buffer->buf.copyBuffer(src->buffer, buf->buffer, slices);
+        ggml_vk_cmd_copy_buffer(subctx, src->buffer, buf->buffer, slices);
 
         return true;
     }
@@ -692,7 +690,7 @@ bool ggml_vk_buffer_read_2d_async(vk_context subctx, vk_buffer& src, size_t offs
     }
 
     ggml_vk_sync_buffers(nullptr, subctx);
-    subctx->s->buffer->buf.copyBuffer(src->buffer, staging_buffer->buffer, staging_slices);
+    ggml_vk_cmd_copy_buffer(subctx, src->buffer, staging_buffer->buffer, staging_slices);
 
     if (width == dpitch) {
         deferred_memcpy(dst, staging_buffer->ptr, staging_size, &subctx->out_memcpys);
@@ -762,9 +760,7 @@ void ggml_vk_buffer_copy_async(vk_context& ctx, vk_buffer& dst, size_t dst_offse
     // Make sure both buffers are on same device
     GGML_ASSERT(src->device == dst->device);
 
-    VkBufferCopy bc{ src_offset, dst_offset, size };
-
-    vkCmdCopyBuffer(ctx->s->buffer->buf, (VkBuffer)src->buffer, (VkBuffer)dst->buffer, 1, &bc);
+    ggml_vk_cmd_copy_buffer(ctx, src->buffer, dst->buffer, vk::BufferCopy{ src_offset, dst_offset, size });
 }
 
 void ggml_vk_buffer_copy(vk_buffer& dst, size_t dst_offset, vk_buffer& src, size_t src_offset, size_t size) {
@@ -797,7 +793,7 @@ void ggml_vk_buffer_memset_async(vk_context& ctx, vk_buffer& dst, size_t offset,
     }
 
     // Fall back to GPU fillBuffer for non-UMA or non-host-visible buffers
-    ctx->s->buffer->buf.fillBuffer(dst->buffer, offset, size, c);
+    ggml_vk_cmd_fill_buffer(ctx, dst->buffer, offset, size, c);
 }
 
 void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, size_t size) {
@@ -827,7 +823,7 @@ void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, size_t siz
 
     std::lock_guard<std::recursive_mutex> guard(dst->device->mutex);
     vk_context subctx = ggml_vk_begin_sync_ctx(dst->device, dst->device->transfer_queue->cmd_pool);
-    subctx->s->buffer->buf.fillBuffer(dst->buffer, begin_aligned, end_aligned - begin_aligned, c);
+    ggml_vk_cmd_fill_buffer(subctx, dst->buffer, begin_aligned, end_aligned - begin_aligned, c);
     ggml_vk_submit_sync(dst->device, subctx);
 }
 
@@ -861,7 +857,7 @@ size_t ggml_vk_buffer_write_n_async(vk_context& subctx, const vk_buffer_region *
         ggml_vk_host_get(r.buf->device, r.host, pinned, pinned_offset);
 
         if (pinned != nullptr) {
-            subctx->s->buffer->buf.copyBuffer(pinned->buffer, r.buf->buffer, { vk::BufferCopy{ pinned_offset, r.offset, r.size } });
+            ggml_vk_cmd_copy_buffer(subctx, pinned->buffer, r.buf->buffer, { vk::BufferCopy{ pinned_offset, r.offset, r.size } });
             continue;
         }
 
@@ -869,7 +865,7 @@ size_t ggml_vk_buffer_write_n_async(vk_context& subctx, const vk_buffer_region *
             break;
         }
 
-        subctx->s->buffer->buf.copyBuffer((*staging)->buffer, r.buf->buffer, { vk::BufferCopy{ *staging_offset, r.offset, r.size } });
+        ggml_vk_cmd_copy_buffer(subctx, (*staging)->buffer, r.buf->buffer, { vk::BufferCopy{ *staging_offset, r.offset, r.size } });
         deferred_memcpy((uint8_t *) (*staging)->ptr + *staging_offset, r.host, r.size, &subctx->in_memcpys);
         *staging_offset += r.size;
     }
@@ -890,7 +886,7 @@ size_t ggml_vk_buffer_read_n_async(vk_context& subctx, const vk_buffer_region * 
         ggml_vk_host_get(r.buf->device, r.host, pinned, pinned_offset);
 
         if (pinned != nullptr) {
-            subctx->s->buffer->buf.copyBuffer(r.buf->buffer, pinned->buffer, { vk::BufferCopy{ r.offset, pinned_offset, r.size } });
+            ggml_vk_cmd_copy_buffer(subctx, r.buf->buffer, pinned->buffer, { vk::BufferCopy{ r.offset, pinned_offset, r.size } });
             continue;
         }
 
@@ -898,7 +894,7 @@ size_t ggml_vk_buffer_read_n_async(vk_context& subctx, const vk_buffer_region * 
             break;
         }
 
-        subctx->s->buffer->buf.copyBuffer(r.buf->buffer, (*staging)->buffer, { vk::BufferCopy{ r.offset, *staging_offset, r.size } });
+        ggml_vk_cmd_copy_buffer(subctx, r.buf->buffer, (*staging)->buffer, { vk::BufferCopy{ r.offset, *staging_offset, r.size } });
         deferred_memcpy(r.host, (const uint8_t *) (*staging)->ptr + *staging_offset, r.size, &subctx->out_memcpys);
         *staging_offset += r.size;
     }
@@ -912,7 +908,7 @@ void ggml_vk_buffer_copy_n_async(vk_context& subctx, const vk_buffer_copy_region
     for (size_t i = 0; i < n; i++) {
         const vk_buffer_copy_region & r = regions[i];
         GGML_ASSERT(r.src->device == r.dst->device);
-        subctx->s->buffer->buf.copyBuffer(r.src->buffer, r.dst->buffer, { vk::BufferCopy{ r.src_offset, r.dst_offset, r.size } });
+        ggml_vk_cmd_copy_buffer(subctx, r.src->buffer, r.dst->buffer, { vk::BufferCopy{ r.src_offset, r.dst_offset, r.size } });
     }
 }
 

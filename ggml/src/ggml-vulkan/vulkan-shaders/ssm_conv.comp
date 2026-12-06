@@ -21,6 +21,8 @@ layout(push_constant) uniform PushConstants {
     uint nb11;
     uint dst_nb0; uint dst_nb1; uint dst_nb2;
     uint nc; uint ncs; uint nr; uint n_t; uint n_s;
+    uint s00;   // src0 element stride along time
+    uint dil;   // taps dil time steps apart
 };
 
 void main() {
@@ -32,19 +34,20 @@ void main() {
         return;
     }
 
-    const uint src0_base = i3 * (nb02 / 4) + i2 + i1 * (nb01 / 4);
+    const uint src0_base = i3 * (nb02 / 4) + i2 * s00 + i1 * (nb01 / 4);
     const uint src1_base = i1 * (nb11 / 4);
 
     float sum = 0.0;
+    const uint st = s00 * dil;
 
     if (nc == 4) {
         sum = dot(
-            vec4(src0[src0_base], src0[src0_base + 1], src0[src0_base + 2], src0[src0_base + 3]),
+            vec4(src0[src0_base], src0[src0_base + st], src0[src0_base + 2 * st], src0[src0_base + 3 * st]),
             vec4(src1[src1_base], src1[src1_base + 1], src1[src1_base + 2], src1[src1_base + 3])
         );
     } else {
         [[unroll]] for (uint i0 = 0; i0 < nc; i0++) {
-            sum += src0[src0_base + i0] * src1[src1_base + i0];
+            sum += src0[src0_base + i0 * st] * src1[src1_base + i0];
         }
     }
 

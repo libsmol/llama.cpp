@@ -1,0 +1,117 @@
+#version 450
+
+// GGML_OP_MOE_FETCH: copy the uncached experts selected by ids to free slots of the cache banks, and write their slots
+// workgroup (chunk, j, i) copies chunk of tensor i of selection j, if j is the first selection of an uncached expert
+
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint n_ids;
+    uint ids_off; uint map_off; uint free_off; uint out_off;
+    uint words0; uint words1; uint words2;       // 16-byte words per expert of each tensor
+    uint src_off0; uint src_off1; uint src_off2; // offsets of the tensors in their bindings, in 16-byte words
+    uint dst_off0; uint dst_off1; uint dst_off2;
+} p;
+
+layout(binding = 0) readonly  buffer IDS  { int  ids[];   };
+layout(binding = 1) readonly  buffer MAP  { int  map_[];  };
+layout(binding = 2) readonly  buffer FREE { int  free_[]; };
+layout(binding = 3) writeonly buffer OUT  { int  out_[];  };
+layout(binding = 4) readonly  buffer S0   { uvec4 s0[];   };
+layout(binding = 5) readonly  buffer S1   { uvec4 s1[];   };
+layout(binding = 6) readonly  buffer S2   { uvec4 s2[];   };
+layout(binding = 7) writeonly buffer D0   { uvec4 d0[];   };
+layout(binding = 8) writeonly buffer D1   { uvec4 d1[];   };
+layout(binding = 9) writeonly buffer D2   { uvec4 d2[];   };
+
+#define MAX_IDS 64
+#define CHUNK 4096 // 16-byte words per workgroup
+
+shared int sh_ids[MAX_IDS];
+shared int sh_first[MAX_IDS]; // the first selection of the same expert
+shared int sh_rank[MAX_IDS];  // rank of the first selection of an uncached expert, -1 otherwise
+
+void main() {
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint chunk = gl_WorkGroupID.x;
+    const uint j     = gl_WorkGroupID.y;
+    const uint t     = gl_WorkGroupID.z;
+    const uint n     = p.n_ids;
+
+    if (tid < n) {
+        sh_ids[tid] = ids[p.ids_off + tid];
+    }
+    barrier();
+    if (tid < n) {
+        int first = int(tid);
+        for (uint k = 0; k < tid; ++k) {
+            if (sh_ids[k] == sh_ids[tid]) {
+                first = int(k);
+                break;
+            }
+        }
+        sh_first[tid] = first;
+    }
+    barrier();
+    if (tid < n) {
+        int rank = -1;
+        if (sh_first[tid] == int(tid) && map_[p.map_off + sh_ids[tid]] < 0) {
+            rank = 0;
+            for (uint k = 0; k < tid; ++k) {
+                if (sh_first[k] == int(k) && map_[p.map_off + sh_ids[k]] < 0) {
+                    rank++;
+                }
+            }
+        }
+        sh_rank[tid] = rank;
+    }
+    barrier();
+
+    if (chunk == 0 && j == 0 && t == 0) {
+        if (tid < n) {
+            const int e    = sh_ids[tid];
+            const int slot = map_[p.map_off + e];
+            out_[p.out_off + tid]     = slot >= 0 ? slot : free_[p.free_off + sh_rank[sh_first[tid]]];
+            out_[p.out_off + n + tid] = e;
+            out_[p.out_off + 2*n + 1 + 2*tid]     = -1;
+            out_[p.out_off + 2*n + 1 + 2*tid + 1] = -1;
+        }
+        barrier();
+        if (tid < n) {
+            const int r = sh_rank[tid];
+            if (r >= 0) {
+                out_[p.out_off + 2*n + 1 + 2*r]     = sh_ids[tid];
+                out_[p.out_off + 2*n + 1 + 2*r + 1] = free_[p.free_off + r];
+            }
+        }
+        if (tid == 0) {
+            int m = 0;
+            for (uint k = 0; k < n; ++k) {
+                m += sh_rank[k] >= 0 ? 1 : 0;
+            }
+            out_[p.out_off + 2*n] = m;
+        }
+    }
+
+    const int r = sh_rank[j];
+    if (r < 0) {
+        return;
+    }
+    const uint e     = uint(sh_ids[j]);
+    const uint s     = uint(free_[p.free_off + r]);
+    const uint words = t == 0 ? p.words0 : t == 1 ? p.words1 : p.words2;
+    const uint begin = chunk*CHUNK;
+    if (begin >= words) {
+        return;
+    }
+    const uint end = min(begin + CHUNK, words);
+    if (t == 0) {
+        for (uint i = begin + tid; i < end; i += 256) { d0[p.dst_off0 + s*words + i] = s0[p.src_off0 + e*words + i]; }
+    } else if (t == 1) {
+        for (uint i = begin + tid; i < end; i += 256) { d1[p.dst_off1 + s*words + i] = s1[p.src_off1 + e*words + i]; }
+    } else {
+        for (uint i = begin + tid; i < end; i += 256) { d2[p.dst_off2 + s*words + i] = s2[p.src_off2 + e*words + i]; }
+    }
+}

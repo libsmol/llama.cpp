@@ -24,6 +24,12 @@ GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_vk_host_buffer_type(voi
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_vk_reg(void);
 
+// a buffer of the device buffer type over the memory of a pinned host buffer (ggml_backend_vk_host_buffer_type), without a copy:
+// the device reads its tensors over the bus. NULL if the buffer is not pinned memory the device can access.
+// also available from the registry as "ggml_backend_host_buffer_alias"
+GGML_BACKEND_API ggml_backend_buffer_t ggml_backend_vk_host_buffer_alias(ggml_backend_dev_t dev, ggml_backend_buffer_t host_buffer);
+typedef ggml_backend_buffer_t (*ggml_backend_host_buffer_alias_t)(ggml_backend_dev_t dev, ggml_backend_buffer_t host_buffer);
+
 #ifdef  __cplusplus
 }
 #endif

@@ -2192,6 +2192,7 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
                 ggml_compute_forward_flash_attn_back(params, masked, tensor);
             } break;
         case GGML_OP_SSM_CONV:
+        case GGML_OP_SSM_CONV_DIL:
             {
                 ggml_compute_forward_ssm_conv(params, tensor);
             } break;
@@ -2262,6 +2263,18 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_TOP_K_MASK:
             {
                 ggml_compute_forward_top_k_mask(params, tensor);
+            } break;
+        case GGML_OP_DFLASH_CONV:
+            {
+                ggml_compute_forward_dflash_conv(params, tensor);
+            } break;
+        case GGML_OP_MOE_FETCH:
+            {
+                ggml_compute_forward_moe_fetch(params, tensor);
+            } break;
+        case GGML_OP_RANGE_MASK:
+            {
+                ggml_compute_forward_range_mask(params, tensor);
             } break;
         case GGML_OP_MAP_CUSTOM1:
             {
@@ -2446,6 +2459,9 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
         case GGML_OP_TOP_K_MASK:
+        case GGML_OP_DFLASH_CONV:
+        case GGML_OP_MOE_FETCH:
+        case GGML_OP_RANGE_MASK:
             {
                 n_tasks = n_threads;
             } break;
@@ -2584,6 +2600,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_FLASH_ATTN_EXT:
         case GGML_OP_FLASH_ATTN_BACK:
         case GGML_OP_SSM_CONV:
+        case GGML_OP_SSM_CONV_DIL:
         case GGML_OP_SSM_SCAN:
         case GGML_OP_LIGHTNING_INDEXER:
             {

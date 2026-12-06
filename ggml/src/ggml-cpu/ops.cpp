@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstring>
+#include <vector>
 
 // ggml_compute_forward_dup
 
@@ -10088,10 +10090,12 @@ static void ggml_compute_forward_ssm_conv_f32(
     const int nth = params->nth;
 
     const int nc  = src1->ne[0]; // d_conv
-    const int ncs = src0->ne[0]; // d_conv - 1 + n_t
+    const int ncs = src0->ne[0]; // (d_conv - 1)*dil + n_t
     const int nr  = src0->ne[1]; // d_inner
     const int n_t =  dst->ne[1]; // tokens per sequence
     const int n_s =  dst->ne[2]; // number of sequences in the batch
+    // GGML_OP_SSM_CONV_DIL: taps dil apart
+    const int dil = dst->op == GGML_OP_SSM_CONV_DIL ? ggml_get_op_params_i32(dst, 0) : 1;
 
     GGML_ASSERT( dst->ne[0] == nr);
     GGML_ASSERT(src0->nb[0] == sizeof(float));
@@ -10123,7 +10127,7 @@ static void ggml_compute_forward_ssm_conv_f32(
 
                 // d_conv
                 for (int i0 = 0; i0 < nc; ++i0) {
-                    sumf += s[i0 + i1*ncs] * c[i0 + i1*nc];
+                    sumf += s[i0*dil + i1*ncs] * c[i0 + i1*nc];
                 }
                 x[i1] = sumf;
             }
@@ -12796,6 +12800,153 @@ void ggml_compute_forward_lightning_indexer(
                 // apply mask
                 dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
             }
+        }
+    }
+}
+
+// ggml_compute_forward_moe_fetch
+
+void ggml_compute_forward_moe_fetch(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * ids_t  = dst->src[0];
+    const ggml_tensor * map_t  = dst->src[1];
+    const ggml_tensor * free_t = dst->src[2];
+    const int n = ggml_get_op_params_i32(dst, 0);
+
+    const int64_t n_ids = ggml_nelements(ids_t);
+    const int32_t * ids   = (const int32_t *) ids_t->data;
+    const int32_t * map   = (const int32_t *) map_t->data;
+    const int32_t * slots = (const int32_t *) free_t->data;
+
+    // the rank of the first selection of each uncached expert among these, -1 for the others
+    std::vector<int32_t> rank(n_ids, -1);
+    std::vector<int32_t> first(n_ids);
+    int32_t m = 0;
+    for (int64_t j = 0; j < n_ids; ++j) {
+        first[j] = (int32_t) j;
+        for (int64_t k = 0; k < j; ++k) {
+            if (ids[k] == ids[j]) {
+                first[j] = (int32_t) k;
+                break;
+            }
+        }
+        if (first[j] == j && map[ids[j]] < 0) {
+            rank[j] = m++;
+        }
+    }
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    if (ith == 0) {
+        int32_t * out = (int32_t *) dst->data;
+        for (int64_t j = 0; j < n_ids; ++j) {
+            const int32_t slot = map[ids[j]];
+            out[j]         = slot >= 0 ? slot : slots[rank[first[j]]];
+            out[n_ids + j] = ids[j];
+        }
+        out[2*n_ids] = m;
+        for (int64_t r = 0; r < n_ids; ++r) {
+            out[2*n_ids + 1 + 2*r]     = -1;
+            out[2*n_ids + 1 + 2*r + 1] = -1;
+        }
+        for (int64_t j = 0; j < n_ids; ++j) {
+            if (rank[j] >= 0) {
+                out[2*n_ids + 1 + 2*rank[j]]     = ids[j];
+                out[2*n_ids + 1 + 2*rank[j] + 1] = slots[rank[j]];
+            }
+        }
+    }
+
+    // the copies, split among the threads by (expert, tensor)
+    int64_t task = 0;
+    for (int64_t j = 0; j < n_ids; ++j) {
+        if (rank[j] < 0) {
+            continue;
+        }
+        for (int i = 0; i < n; ++i, ++task) {
+            if (task % nth != ith) {
+                continue;
+            }
+            const ggml_tensor * src = dst->src[3 + i];
+            const ggml_tensor * bank = dst->src[3 + n + i];
+            const size_t size = src->nb[2];
+            memcpy((char *) bank->data + (size_t) slots[rank[j]]*size, (const char *) src->data + (size_t) ids[j]*size, size);
+        }
+    }
+}
+
+// ggml_compute_forward_range_mask
+
+void ggml_compute_forward_range_mask(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const int32_t * ranges = (const int32_t *) dst->src[0]->data;
+    const int64_t n_cols = dst->ne[0];
+
+    for (int64_t r = params->ith; r < dst->ne[1]; r += params->nth) {
+        const int64_t lo = ranges[2*r];
+        const int64_t hi = ranges[2*r + 1];
+        if (dst->type == GGML_TYPE_F16) {
+            ggml_fp16_t * row = (ggml_fp16_t *) ((char *) dst->data + r*dst->nb[1]);
+            const ggml_fp16_t keep = GGML_CPU_FP32_TO_FP16(0.0f);
+            const ggml_fp16_t drop = GGML_CPU_FP32_TO_FP16(-INFINITY);
+            for (int64_t c = 0; c < n_cols; ++c) {
+                row[c] = c >= lo && c < hi ? keep : drop;
+            }
+        } else {
+            float * row = (float *) ((char *) dst->data + r*dst->nb[1]);
+            for (int64_t c = 0; c < n_cols; ++c) {
+                row[c] = c >= lo && c < hi ? 0.0f : -INFINITY;
+            }
+        }
+    }
+}
+
+// ggml_compute_forward_dflash_conv
+
+void ggml_compute_forward_dflash_conv(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * x    = dst->src[0];
+    const ggml_tensor * dyn  = dst->src[1];
+    const ggml_tensor * base = dst->src[2];
+
+    const int side     = ggml_get_op_params_i32(dst, 0);
+    const int n_blocks = ggml_get_op_params_i32(dst, 1);
+
+    const int64_t C  = x->ne[0];
+    const int64_t T  = x->ne[1];
+    const int64_t K  = base->ne[1];
+    const int64_t G  = dyn->ne[0] / (2 * K);
+    const int64_t gs = C / G;
+    const int64_t bs = T / n_blocks;
+    const int64_t n_taps = std::min(K, bs);
+
+    const float * xd = (const float *) x->data;
+    const float * dd = (const float *) dyn->data;
+    const float * bd = (const float *) base->data;
+
+    // one thread per token range
+    const int64_t dt = (T + params->nth - 1) / params->nth;
+    const int64_t t0 = dt * params->ith;
+    const int64_t t1 = std::min(t0 + dt, T);
+
+    for (int64_t t = t0; t < t1; ++t) {
+        const int64_t tb = t % bs;
+        float * out = (float *) ((char *) dst->data + t * dst->nb[1]);
+        for (int64_t c = 0; c < C; ++c) {
+            const int64_t g = c / gs;
+            float r = 0.0f;
+            for (int64_t k = 0; k < n_taps; ++k) {
+                // separate statements: the same roundings as the add / mul / add ops this replaces
+                const float w    = dd[t * dyn->ne[0] + g + G * (k + K * side)] + bd[c + C * (k + K * side)];
+                const float v    = tb >= k ? xd[(t - k) * C + c] : 0.0f;
+                const float term = w * v;
+                r = k == 0 ? term : r + term;
+            }
+            out[c] = r;
         }
     }
 }

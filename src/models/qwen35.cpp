@@ -400,6 +400,12 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     cb(beta, "beta", il);
     cb(alpha, "alpha", il);
 
+    // the projections of the layer input first, together: backends fuse their consumers into later ops that then read
+    // them (Vulkan: the gated norm reads z, the delta net scan alpha and beta), so they are computed, and kept, before
+    ggml_build_forward_expand(gf, z);
+    ggml_build_forward_expand(gf, beta);
+    ggml_build_forward_expand(gf, alpha);
+
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "beta_sigmoid", il);
 

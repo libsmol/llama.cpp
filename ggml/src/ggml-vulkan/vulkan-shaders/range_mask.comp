@@ -1,0 +1,33 @@
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+
+// GGML_OP_RANGE_MASK: dst[c, r] = 0 if lo <= c < hi for the range (lo, hi) of row r, else -inf
+// only moves bits: f16 needs no float16 arithmetic
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint n_cols;
+    uint ninf;     // bits of -inf
+    uint r_offset; // in ints
+    uint d_offset; // in elements
+    uint nbd1;     // in elements
+} p;
+
+layout(binding = 0, std430) readonly  buffer R { int data_r[]; };
+layout(binding = 1, std430) writeonly buffer D { MASK_TYPE data_d[]; };
+
+#define CHUNK 2048
+
+void main() {
+    const uint row   = gl_WorkGroupID.y;
+    const int  lo    = data_r[p.r_offset + 2*row];
+    const int  hi    = data_r[p.r_offset + 2*row + 1];
+    const uint begin = gl_WorkGroupID.x*CHUNK;
+    const uint end   = min(begin + CHUNK, p.n_cols);
+    const uint d_row = p.d_offset + row*p.nbd1;
+    for (uint c = begin + gl_LocalInvocationID.x; c < end; c += 256) {
+        data_d[d_row + c] = MASK_TYPE(int(c) >= lo && int(c) < hi ? 0u : p.ninf);
+    }
+}

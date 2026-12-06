@@ -24,6 +24,15 @@ struct llama_moe_cache_lookup {
     int32_t       il      = -1;
     ggml_tensor * slots   = nullptr; // [n_expert_used, n_tokens] slots of the selected experts in the MoE cache, nullptr if the layer does not read the cache
     ggml_tensor * cpu_ids = nullptr; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
+    bool          direct  = false;   // the misses are computed on the device from host memory, with no copy callback
+};
+
+// a MoE layer of a graph that reads its uncached experts directly from host memory (see llama_moe_cache::before_compute)
+struct llama_moe_cache_direct {
+    int32_t il;
+    int32_t n_ids;    // selected experts, n_tokens*n_expert_used
+    int32_t n_tokens;
+    bool    fetch;    // GGML_OP_MOE_FETCH fetched the uncached experts into the cache, else they were read from host memory
 };
 
 // builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]
@@ -38,6 +47,9 @@ enum llama_moe_cache_scale {
 
 // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
+// direct reads: if the host experts are in pinned memory that the device can read, small batches do not stop at each layer:
+// the device reads the cached experts from the cache and the others over the bus, then before_compute() of the next graph
+// caches the experts the graph used, as the copy callback would have, and uploads the slot maps
 class llama_moe_cache {
 public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
@@ -47,6 +59,13 @@ public:
 
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;
+
+    // the host experts of w as a device tensor over the same memory (direct reads), else w
+    ggml_tensor * get_host_experts(ggml_tensor * w) const;
+
+    // before the graph that reads the cache for the given direct layers is computed: caches the experts the previous graph
+    // read directly, then uploads the slot maps of the direct layers
+    void before_compute(const std::vector<llama_moe_cache_direct> & direct);
 
     // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
 
@@ -72,6 +91,8 @@ public:
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
 private:
+    llama_moe_cache_lookup build_lookup_direct(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
+
     struct impl;
     std::unique_ptr<impl> pimpl;
 };

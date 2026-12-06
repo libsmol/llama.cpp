@@ -415,6 +415,10 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_DFLASH_CONV,
+        GGML_OP_MOE_FETCH,
+        GGML_OP_RANGE_MASK,
+        GGML_OP_SSM_CONV_DIL,
 
         GGML_OP_UNARY,
 
@@ -2352,6 +2356,14 @@ extern "C" {
             struct ggml_tensor  * sx,
             struct ggml_tensor  * c);
 
+    // ggml_ssm_conv with the taps dilation apart: result[i1, t, s] = sum_k sx[t + k*dilation, i1, s] * c[k, i1],
+    // sx [(d_conv - 1)*dilation + n_t, d_inner, n_s]
+    GGML_API struct ggml_tensor * ggml_ssm_conv_dil(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * sx,
+            struct ggml_tensor  * c,
+            int                   dilation);
+
     GGML_API struct ggml_tensor * ggml_ssm_scan(
             struct ggml_context * ctx,
             struct ggml_tensor  * s,
@@ -2596,6 +2608,43 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // DFlash2 per-token grouped causal convolution, within each of the n_blocks equal blocks of tokens:
+    //   result[c, t] = sum_{k < min(K, block)} (dynamic[c / (C / G) + G * (k + K * side), t] + base[c, k, side]) * x[c, t - k]
+    // where x[c, t - k] is 0 before the start of t's block. The taps are added in order k = 0, 1, ...
+    //   x: [C, n_tokens], dynamic: [G * K * 2, n_tokens], base: [C, K, 2], all f32; side: 0 or 1
+    GGML_API struct ggml_tensor * ggml_dflash_conv(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * dynamic,
+            struct ggml_tensor  * base,
+            int                   side,
+            int                   n_blocks);
+
+    // MoE expert cache: copy the uncached experts selected by ids from their host tensors to free slots of the cache banks
+    //   ids:  I32 [n_ids], the selected experts
+    //   map:  I32 [n_expert], the slot of each expert in the banks, -1 if it is not cached
+    //   free_slots: I32 [n_free], n_free >= n_ids: the distinct uncached experts take them in the order of their first selection
+    //   srcs[i]: [ne0, ne1, n_expert] experts, dsts[i]: [ne0, ne1, n_slot] banks of the same type and shape per expert, i < n <= 3
+    // the banks are written in place; the result is I32 [4*n_ids + 1]:
+    //   [0, n_ids): the slot of each selected expert, [n_ids, 2*n_ids): ids,
+    //   [2*n_ids]: the number m of fetched experts, then m pairs (expert, slot) in the order of the free slots, then -1
+    GGML_API struct ggml_tensor * ggml_moe_fetch(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * map,
+            struct ggml_tensor  * free_slots,
+            struct ggml_tensor ** srcs,
+            struct ggml_tensor ** dsts,
+            int                   n);
+
+    // additive mask from ranges: result[c, r] = 0 if ranges[0, r] <= c < ranges[1, r], else -inf
+    //   ranges: I32 [2, n_rows]; result: [n_cols, n_rows] of type F16 or F32
+    GGML_API struct ggml_tensor * ggml_range_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * ranges,
+            int64_t               n_cols,
+            enum ggml_type        type);
 
     // custom operators
 

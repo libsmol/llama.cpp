@@ -6,6 +6,7 @@
 
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
+#include <functional>
 #include <map>
 
 class llama_memory_hybrid_idx_context;
@@ -1642,6 +1643,7 @@ struct llama_model_dflash : public llama_model_base {
         VARIANT_DFLASH2,
         VARIANT_DSPARK,
         VARIANT_LILICORR,
+        VARIANT_DSPINE,
     };
 
     enum backbone_type {
@@ -1661,6 +1663,7 @@ struct llama_model_dflash : public llama_model_base {
     void load_tensors_dflash2_conv();
     void load_tensors_dspark(int64_t n_vocab_draft);
     void load_tensors_lilicorr();
+    void load_tensors_dspine();
     void load_tensors_layers_base();
     void load_tensors_layers_dsv4();
     void load_tensors_layers_mistral_large4();
@@ -1692,6 +1695,9 @@ struct llama_model_dflash : public llama_model_base {
         ggml_tensor * build_layers(ggml_tensor * inp_tokens);
         ggml_tensor * build_logits(ggml_tensor * cur);
         ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il);
+
+        // optional, applied to the output of every layer of build_layers (DSpine code bridge)
+        std::function<ggml_tensor * (ggml_tensor * cur, int il)> post_layer;
     };
 
     struct graph_dflash : public graph_base {
@@ -1708,6 +1714,10 @@ struct llama_model_dflash : public llama_model_base {
 
     struct graph_lilicorr : public graph_base {
         graph_lilicorr(const llm_graph_params & params);
+    };
+
+    struct graph_dspine : public graph_base {
+        graph_dspine(const llm_graph_params & params);
     };
 
     struct graph_dsv4 : public llama_model_deepseek4::graph {
@@ -1728,6 +1738,11 @@ struct llama_model_dflash : public llama_model_base {
     static ggml_tensor * build_inject_inp(llm_graph_context & g, const llama_model & model);
     static ggml_tensor * get_tok_embd(const llm_graph_context & g, const llama_model & model);
     static ggml_tensor * get_lm_head(const llm_graph_context & g, const llama_model & model);
+
+    // the n_cand best output candidates of cur [n_embd, n_tokens] by the approximate head (dflash_output_approx), rescored
+    // with the original head: cand I32 [n_cand, n_tokens], exact [n_cand, n_tokens]; false without an approximate head
+    static bool build_approx_candidates(llm_graph_context & g, const llama_model & model, ggml_tensor * cur, int64_t n_cand,
+            ggml_tensor *& cand, ggml_tensor *& exact);
 
     // DFlash2 local conv, run by the base layers of DFlash2 and LiliCorr drafts
     static ggml_tensor * build_dflash2_conv(llm_graph_context & g, ggml_tensor * hidden, ggml_tensor * dynamic, ggml_tensor * base, int side);
@@ -3145,6 +3160,7 @@ struct llama_model_qwen4exp : public llama_model_base {
 
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    void post_load_data() override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
 
     struct graph : public llm_build_delta_net_base {
@@ -3158,7 +3174,7 @@ struct llama_model_qwen4exp : public llama_model_base {
         // HC replaces every layer norm: residual is [n_embd, hc, n_tokens]
         struct hc_mix {
             ggml_tensor * cur;     // the mixed [n_embd, T] stream
-            ggml_tensor * inject;  // [hc, T] scatter weights, null when the inject weights are null
+            ggml_tensor * inject;  // [hc, T] scatter weights before their 1/hc, null when the inject weights are null
         };
 
         hc_mix build_hc_mix(
@@ -3168,7 +3184,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * w_up,
                     ggml_tensor * w_inject,
                     ggml_tensor * w_down_inject, // [w_down | w_inject] in one weight, can be null
-                            int   il);
+                            int   il,
+                           bool   up_interleaved = false); // the rows of w_up interleaved by stream (llama_layer::hc_attn_up_il)
 
         ggml_tensor * build_hc_combine(
                     ggml_tensor * residual,
@@ -3184,13 +3201,15 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inp_pos,
                             int   il);
 
-        // dense self-attention over the cells the QSA mask keeps
+        // dense self-attention over the cells the QSA mask keeps, or over the K/V rows sel_rows with the mask sel of the
+        // rows (see build_qsa_sel)
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
                     ggml_tensor * q_cur,
                     ggml_tensor * k_cur,
                     ggml_tensor * v_cur,
                     ggml_tensor * sel,
+                    ggml_tensor * sel_rows,
                         int64_t   n_sel,
                           float   kq_scale,
                             int   il);
@@ -3198,12 +3217,51 @@ struct llama_model_qwen4exp : public llama_model_base {
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
 
-        // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
+        // QSA indexer: the keys of this ubatch stored and pooled, the pooled keys of all blocks, the queries of the ubatch
+        struct qsa_index {
+            ggml_tensor * q;       // [idx_dim, n_idx_h, n_tokens]
+            ggml_tensor * pooled;  // [idx_dim, 1, n_pool]
+            ggml_tensor * weights; // [n_idx_h, n_tokens]
+        };
+
+        qsa_index build_qsa_index(
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                            int   il);
+
+        // the selection of build_qsa_sel for the tokens [t0, t0 + n_tok) of the ubatch, ordered after dep if not null
+        ggml_tensor * build_qsa_mask(
+          llm_graph_input_kpool * inp_kpool,
+              const qsa_index &   ix,
+                        int64_t   t0,
+                        int64_t   n_tok,
+                    ggml_tensor * dep,
+                    ggml_tensor ** sel_rows,
+                            int   il);
+
+        // QSA attention of a large ubatch in chunks of tokens: the selection masks are [n_kv, chunk] instead of
+        // [n_kv, n_tokens], so the compute buffer does not grow with the ubatch times the context
+        ggml_tensor * build_attn_qsa_chunked(
+        llm_graph_input_attn_kv * inp,
+          llm_graph_input_kpool * inp_kpool,
+              const qsa_index &   ix,
+                    ggml_tensor * q_cur,
+                    ggml_tensor * k_cur,
+                    ggml_tensor * v_cur,
+                        int64_t   chunk,
+                          float   kq_scale,
+                            int   il);
+
+        // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail, or with the row inputs of inp_kpool (a
+        // few tokens) the cells as K/V rows (*sel_rows, I32 [n_sel, n_tokens]) and their additive mask [n_sel, n_tokens]
         ggml_tensor * build_qsa_sel(
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
+                    ggml_tensor ** sel_rows,
                             int   il);
 
         ggml_tensor * build_layer_attn_linear(

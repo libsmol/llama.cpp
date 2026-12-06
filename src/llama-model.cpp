@@ -39,6 +39,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
@@ -2166,6 +2167,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
 
+    post_load_data();
+
     return true;
 }
 
@@ -3732,13 +3735,15 @@ llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
         case llama_model_dflash::VARIANT_DFLASH2:  return LLAMA_DFLASH_VARIANT_DFLASH2;
         case llama_model_dflash::VARIANT_DSPARK:   return LLAMA_DFLASH_VARIANT_DSPARK;
         case llama_model_dflash::VARIANT_LILICORR: return LLAMA_DFLASH_VARIANT_LILICORR;
+        case llama_model_dflash::VARIANT_DSPINE:   return LLAMA_DFLASH_VARIANT_DSPINE;
     }
 
     return LLAMA_DFLASH_VARIANT_NONE;
 }
 
 int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
-    return model->hparams.dflash_selector_top_k;
+    // DSpine packs its lattice like DFlash2's, with its refinement width as the candidate count
+    return model->hparams.dspine_head_top_k > 0 ? (int32_t) model->hparams.dspine_head_top_k : (int32_t) model->hparams.dflash_selector_top_k;
 }
 
 int32_t llama_model_n_head(const llama_model * model) {
@@ -3758,6 +3763,171 @@ int32_t llama_model_n_swa(const llama_model * model) {
     return model->hparams.n_swa;
 }
 
+bool llama_model_layer_is_swa(const llama_model * model, int32_t il) {
+    return il >= 0 && (uint32_t) il < model->hparams.n_layer() && model->hparams.is_swa((uint32_t) il);
+}
+
+// the approximate head cache file: header, then the rows
+struct llama_dflash_approx_header {
+    char     magic[4];       // "DFAH"
+    uint32_t version;
+    int32_t  type;           // of the copy
+    int32_t  src_type;       // of the head
+    int64_t  ne0, ne1;
+    uint64_t fingerprint;    // of the head (llama_dflash_head_fingerprint)
+};
+
+static constexpr uint32_t LLAMA_DFLASH_APPROX_VERSION = 1;
+
+// FNV-1a over the type and shape of the head and 64 of its rows, evenly spaced
+static uint64_t llama_dflash_head_fingerprint(const ggml_tensor * out) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    const auto mix = [&h](const void * p, size_t n) {
+        const uint8_t * b = (const uint8_t *) p;
+        for (size_t i = 0; i < n; ++i) {
+            h = (h ^ b[i]) * 0x100000001b3ull;
+        }
+    };
+    const int32_t type = out->type;
+    mix(&type, sizeof(type));
+    mix(out->ne, 2 * sizeof(out->ne[0]));
+    const size_t row = ggml_row_size(out->type, out->ne[0]);
+    std::vector<uint8_t> buf(row);
+    for (int64_t i = 0; i < 64; ++i) {
+        const int64_t r = i * (out->ne[1] - 1) / 63;
+        ggml_backend_tensor_get(out, buf.data(), r * row, row);
+        mix(buf.data(), row);
+    }
+    return h;
+}
+
+bool llama_model_dflash_build_approx_head(llama_model * model_dft, const llama_model * model_tgt, const char * cache_dir) {
+    // DFlash2 / DSpine drafts, or the MTP layers of the target itself (model_dft == model_tgt)
+    const bool mtp = model_dft != nullptr && model_dft == model_tgt && model_tgt->hparams.n_layer_nextn > 0;
+    if (model_dft == nullptr || model_tgt == nullptr ||
+        (model_dft->dflash_selector_hidden == nullptr && model_dft->dspine_codebook == nullptr && !mtp)) {
+        return false;
+    }
+    if (model_dft->dflash_output_approx != nullptr) {
+        return true;
+    }
+    const ggml_tensor * out = model_tgt->output;
+    // 2-bit is enough to rank: the selector only sees candidates rescored with the original weights
+    const ggml_type     type = GGML_TYPE_Q2_K;
+    if (out == nullptr || out->buffer == nullptr || out->type == type || ggml_get_type_traits(out->type)->to_float == nullptr ||
+        out->ne[2] != 1 || out->ne[3] != 1 || out->ne[0] % ggml_blck_size(type) != 0 || !ggml_is_contiguous(out) ||
+        out->ne[1] != (int64_t) model_tgt->vocab.n_tokens()) {
+        // (a head padded past the vocabulary would rank the padding rows)
+        return false;
+    }
+
+    const int64_t t_start  = ggml_time_us();
+    const int64_t n_per_row = out->ne[0];
+    const int64_t n_rows    = out->ne[1];
+
+    ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(ip));
+    ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), type, n_per_row, n_rows);
+    ggml_set_name(t, "dflash_output_approx");
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_buffer_get_type(out->buffer)));
+    if (!buf) {
+        LLAMA_LOG_WARN("%s: could not allocate the approximate head\n", __func__);
+        return false;
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    const size_t src_row = ggml_row_size(out->type, n_per_row);
+    const size_t dst_row = ggml_row_size(type, n_per_row);
+
+    // the cache file, if there is one for this head
+    llama_dflash_approx_header hdr = { { 'D', 'F', 'A', 'H' }, LLAMA_DFLASH_APPROX_VERSION, type, out->type, n_per_row, n_rows, 0 };
+    std::string path;
+    if (cache_dir != nullptr && cache_dir[0] != '\0') {
+        hdr.fingerprint = llama_dflash_head_fingerprint(out);
+        char name[64];
+        snprintf(name, sizeof(name), "dflash-approx-head-%016llx.bin", (unsigned long long) hdr.fingerprint);
+        path = std::string(cache_dir) + "/" + name;
+    }
+    bool loaded = false;
+    if (!path.empty()) {
+        if (FILE * f = fopen(path.c_str(), "rb")) {
+            llama_dflash_approx_header fh;
+            std::vector<uint8_t> data;
+            if (fread(&fh, sizeof(fh), 1, f) == 1 && memcmp(&fh, &hdr, sizeof(fh)) == 0) {
+                const int64_t rows_per = 4096;
+                data.resize(rows_per * dst_row);
+                loaded = true;
+                for (int64_t r0 = 0; r0 < n_rows && loaded; r0 += rows_per) {
+                    const int64_t nr = std::min(rows_per, n_rows - r0);
+                    loaded = fread(data.data(), dst_row, nr, f) == (size_t) nr;
+                    if (loaded) {
+                        ggml_backend_tensor_set(t, data.data(), r0 * dst_row, nr * dst_row);
+                    }
+                }
+            }
+            fclose(f);
+            if (!loaded) {
+                LLAMA_LOG_WARN("%s: ignoring the invalid cache file %s\n", __func__, path.c_str());
+            }
+        }
+    }
+
+    if (!loaded) {
+        // read back, dequantize and requantize in blocks of rows (workers convert, the caller does the copies)
+        const int      n_threads = std::max(1u, std::thread::hardware_concurrency());
+        const int64_t  rows_per  = 512;
+        const int64_t  block     = rows_per * n_threads;
+        std::vector<uint8_t> src(block * src_row), dst(block * dst_row);
+        std::vector<std::vector<float>> f32(n_threads, std::vector<float>(rows_per * n_per_row));
+        const ggml_to_float_t to_float = ggml_get_type_traits(out->type)->to_float;
+
+        // the cache file is written alongside (under a temporary name until it is complete)
+        const std::string tmp = path.empty() ? std::string() : path + ".tmp." + std::to_string((long long) t_start);
+        FILE * fw = tmp.empty() ? nullptr : fopen(tmp.c_str(), "wb");
+        bool write_ok = fw != nullptr && fwrite(&hdr, sizeof(hdr), 1, fw) == 1;
+
+        for (int64_t r0 = 0; r0 < n_rows; r0 += block) {
+            const int64_t nr = std::min(block, n_rows - r0);
+            ggml_backend_tensor_get(out, src.data(), r0 * src_row, nr * src_row);
+            std::vector<std::thread> workers;
+            for (int i = 0; i < n_threads; ++i) {
+                const int64_t a = i * rows_per;
+                if (a >= nr) {
+                    break;
+                }
+                workers.emplace_back([&, i, a]() {
+                    const int64_t n = std::min(rows_per, nr - a);
+                    for (int64_t r = 0; r < n; ++r) {
+                        to_float(src.data() + (a + r) * src_row, f32[i].data() + r * n_per_row, n_per_row);
+                    }
+                    ggml_quantize_chunk(type, f32[i].data(), dst.data() + a * dst_row, 0, n, n_per_row, nullptr);
+                });
+            }
+            for (auto & w : workers) {
+                w.join();
+            }
+            ggml_backend_tensor_set(t, dst.data(), r0 * dst_row, nr * dst_row);
+            write_ok = write_ok && fwrite(dst.data(), dst_row, nr, fw) == (size_t) nr;
+        }
+
+        if (fw != nullptr) {
+            write_ok = fclose(fw) == 0 && write_ok;
+            if (!write_ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
+                std::remove(tmp.c_str());
+                LLAMA_LOG_WARN("%s: could not write the cache file %s\n", __func__, path.c_str());
+            }
+        }
+    }
+
+    model_dft->dflash_output_approx = t;
+    std::vector<ggml_backend_buffer_ptr> bufs;
+    bufs.emplace_back(std::move(buf));
+    model_dft->pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
+
+    LLAMA_LOG_INFO("%s: %s copy of %s (%.0f MiB) %s in %.1f s\n", __func__, ggml_type_name(type), out->name,
+            n_rows * dst_row / 1024.0 / 1024.0, loaded ? ("read from " + path).c_str() : "built", (ggml_time_us() - t_start) / 1e6);
+    return true;
+}
 
 uint32_t llama_model_n_cls_out(const struct llama_model * model) {
     return model->hparams.n_cls_out;

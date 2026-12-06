@@ -425,6 +425,9 @@ struct llama_layer {
     struct ggml_tensor * dflash_wk_ctx          = nullptr;
     struct ggml_tensor * dflash_wv_ctx          = nullptr;
     struct ggml_tensor * dflash_attn_k_ctx_norm = nullptr;
+    // DSpine code bridge, per layer: code read [n_embd -> code] and feature write [rank -> n_embd]
+    struct ggml_tensor * dspine_read  = nullptr;
+    struct ggml_tensor * dspine_write = nullptr;
 
     struct ggml_tensor * lilicorr_attn_norm       = nullptr;
     struct ggml_tensor * lilicorr_mlp_norm        = nullptr;
@@ -622,6 +625,10 @@ struct llama_layer {
     struct ggml_tensor * hc_ffn_down    = nullptr;
     struct ggml_tensor * hc_ffn_up      = nullptr;
     struct ggml_tensor * hc_ffn_inject  = nullptr;
+    // hc_attn_up / hc_ffn_up with the rows of the hc streams interleaved (row e*hc + s is stream s of channel e, see
+    // llama_model_qwen4exp::post_load_data): the Vulkan HC_PRE fusions read all streams of a channel from one tile
+    bool hc_attn_up_il = false;
+    bool hc_ffn_up_il  = false;
     struct ggml_tensor * hc_attn_down_inject = nullptr; // [hc_attn_down | hc_attn_inject] in one weight
     struct ggml_tensor * hc_ffn_down_inject  = nullptr; // [hc_ffn_down | hc_ffn_inject] in one weight
     struct ggml_tensor * wqkv_z              = nullptr; // [wqkv | wqkv_gate] in one weight
@@ -939,6 +946,13 @@ struct llama_model {
     struct ggml_tensor * dspark_markov_ctx_mix   = nullptr; // rnn markov head: f_rnn from target features
     struct ggml_tensor * dspark_markov_ctx_norm  = nullptr;
 
+    // DSpine code bridge (shared by every layer)
+    struct ggml_tensor * dspine_codebook  = nullptr; // [code, n_vocab]
+    struct ggml_tensor * dspine_gate      = nullptr; // [code, rank] own-code gate
+    struct ggml_tensor * dspine_gate_b    = nullptr; // [rank]
+    struct ggml_tensor * dspine_pred_gate = nullptr; // [code, rank] predecessor gate
+    struct ggml_tensor * dspine_prev      = nullptr; // [code, rank] predecessor value
+
     // zaya1
     struct ggml_tensor * res_scale_in   = nullptr;
     struct ggml_tensor * res_scale_in_b = nullptr;
@@ -946,6 +960,8 @@ struct llama_model {
     struct ggml_tensor * dflash_selector_prev   = nullptr;
     struct ggml_tensor * dflash_selector_next   = nullptr;
     struct ggml_tensor * dflash_selector_hidden = nullptr;
+    // DFlash2: low-precision copy of the target lm_head, ranks the vocabulary before the exact rescoring
+    struct ggml_tensor * dflash_output_approx = nullptr;
 
     struct ggml_tensor * lilicorr_token_proj          = nullptr;
     struct ggml_tensor * lilicorr_token_proj_b        = nullptr;
@@ -1082,11 +1098,17 @@ struct llama_model {
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
 
+    // optional, runs once the tensor data is loaded
+    virtual void post_load_data() {}
+
 protected:
     llama_model_params params;
 
     struct impl;
     std::unique_ptr<impl> pimpl;
+
+    // adds a tensor (and its buffer) the model then owns
+    friend bool llama_model_dflash_build_approx_head(llama_model * model_dft, const llama_model * model_tgt, const char * cache_dir);
 };
 
 llama_model * llama_model_create(llm_arch arch, const llama_model_params & params);

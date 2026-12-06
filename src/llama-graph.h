@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "llama-moe-cache.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -1074,6 +1075,9 @@ public:
 
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;
+
+    // the MoE layers that read uncached experts directly from host memory, see llama_moe_cache::before_compute
+    std::vector<llama_moe_cache_direct> moe_direct;
 
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;

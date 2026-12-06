@@ -1,0 +1,131 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#define BINDING_IDX_K 0u
+
+#include "types.glsl"
+#include "fa_types.glsl"
+#define FaTypeV GGML_TYPE_F32
+
+layout(constant_id = 0) const uint FaTypeK = GGML_TYPE_F32;
+layout(constant_id = 1) const uint FaBlockBytesK = 4;
+
+#include "flash_attn_dequant.glsl"
+
+// The lightning indexer for a few tokens (decode, speculative verification) over keys gathered by cell from a cache:
+// GET_ROWS(cache, cells) + LIGHTNING_INDEXER in one pass that reads each key once, in place. Four invocations share a
+// key, 32 elements each, and reduce their partial dot products with two shuffles; the queries of all heads and tokens
+// sit in shared memory. Scores are accumulated in f32 (the tiled indexer rounds q and k to f16).
+#define HEAD_SIZE 128
+#define WG_SIZE   256
+#define LPK       4                    // invocations per key
+#define EPL       (HEAD_SIZE / LPK)    // elements per invocation
+#define KPW       (WG_SIZE / LPK)      // keys per workgroup
+#define MAX_QH    32                   // n_tokens * n_heads
+#define QROW      (HEAD_SIZE + LPK)    // a padded query row: the LPK slices of a row start in distinct banks
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer QBuf { float q[]; };
+layout(binding = 1) readonly buffer KBufF16 { float16_t k_f16[]; };
+layout(binding = 1) readonly buffer KBufF32 { float k_f32[]; };
+layout(binding = 1) readonly buffer KBufBF16 { uint16_t k_bf16[]; };
+layout(binding = 2) readonly buffer WBuf { float weights[]; };
+layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
+layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
+layout(binding = 5) readonly buffer CBuf { int cells[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;       // keys (cells)
+    uint n_heads;
+    uint n_tokens;
+    uint q_nb1;      // elements
+    uint q_nb2;
+    uint k_nb1;      // bytes: a cache row
+    uint k_off;      // bytes: the keys within a row
+    uint w_nb1;      // elements
+    uint m_nb1;
+    uint d_nb1;
+    uint c_off;      // elements: the cells
+};
+
+shared float q_sh[MAX_QH * QROW];
+shared float w_sh[MAX_QH];
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint ik   = gl_WorkGroupID.x * KPW + tid / LPK;
+    const uint part = tid % LPK;
+    const uint n_qh = n_tokens * n_heads;
+
+    if (fa_type_needs_shmem(FaTypeK)) {
+        init_iq_shmem(gl_WorkGroupSize);
+    }
+
+    for (uint i = tid; i < n_qh * HEAD_SIZE; i += WG_SIZE) {
+        const uint qh = i / HEAD_SIZE;
+        const uint e  = i % HEAD_SIZE;
+        const uint t  = qh / n_heads;
+        const uint h  = qh % n_heads;
+        q_sh[qh * QROW + (e / EPL) * (EPL + 1) + e % EPL] = q[h * q_nb1 + t * q_nb2 + e];
+    }
+    if (tid < n_qh) {
+        w_sh[tid] = weights[tid % n_heads + (tid / n_heads) * w_nb1];
+    }
+
+    // this invocation's slice of the key, zero past n_kv (those invocations still take part in the shuffles)
+    const uint k_block_elems = fa_block_elems(FaTypeK);
+    const uint k_elem_bytes  = FaBlockBytesK / k_block_elems;
+    float kv[EPL];
+    [[unroll]] for (uint j = 0; j < EPL; ++j) {
+        kv[j] = 0.0;
+    }
+    if (ik < n_kv) {
+        const uint k_offset = uint(cells[c_off + ik]) * k_nb1 + k_off;
+        [[unroll]] for (uint c4 = 0; c4 < EPL / 4; ++c4) {
+            const uint e0 = part * EPL + c4 * 4;
+            vec4 v;
+            if (FaTypeK == GGML_TYPE_F16) {
+                const uint e = k_offset / 2 + e0;
+                v = vec4(k_f16[e], k_f16[e + 1], k_f16[e + 2], k_f16[e + 3]);
+            } else if (FaTypeK == GGML_TYPE_F32) {
+                const uint e = k_offset / 4 + e0;
+                v = vec4(k_f32[e], k_f32[e + 1], k_f32[e + 2], k_f32[e + 3]);
+            } else if (FaTypeK == GGML_TYPE_BF16) {
+                const uint e = k_offset / 2 + e0;
+                v = bf16_to_fp32(uvec4(k_bf16[e], k_bf16[e + 1], k_bf16[e + 2], k_bf16[e + 3]));
+            } else {
+                v = vec4(dequantize4(e0 / k_block_elems, e0 % k_block_elems, k_offset / FaBlockBytesK, BINDING_IDX_K));
+            }
+            kv[c4 * 4 + 0] = v.x;
+            kv[c4 * 4 + 1] = v.y;
+            kv[c4 * 4 + 2] = v.z;
+            kv[c4 * 4 + 3] = v.w;
+        }
+    }
+
+    barrier();
+
+    for (uint t = 0; t < n_tokens; ++t) {
+        float score = 0.0;
+        for (uint h = 0; h < n_heads; ++h) {
+            const uint qh   = t * n_heads + h;
+            const uint base = qh * QROW + part * (EPL + 1);
+            float d = 0.0;
+            [[unroll]] for (uint j = 0; j < EPL; ++j) {
+                d += kv[j] * q_sh[base + j];
+            }
+            d += subgroupShuffleXor(d, 1);
+            d += subgroupShuffleXor(d, 2);
+            score += max(d, 0.0) * w_sh[qh];
+        }
+        if (part == 0 && ik < n_kv) {
+            dst[ik + t * d_nb1] = score + float(mask[ik + t * m_nb1]);
+        }
+    }
+}

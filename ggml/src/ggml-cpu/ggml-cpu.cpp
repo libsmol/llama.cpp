@@ -561,6 +561,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_RWKV_WKV7:
         case GGML_OP_RMS_NORM_BACK:
         case GGML_OP_SSM_CONV:
+        case GGML_OP_SSM_CONV_DIL:
         case GGML_OP_CROSS_ENTROPY_LOSS:
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
         case GGML_OP_OPT_STEP_ADAMW:

@@ -268,6 +268,246 @@ struct server_batch {
     }
 };
 
+// --spec-draft-adaptive: the draft length L of the next step (0: no draft, else n_min..n_max) with the highest expected
+// throughput E(L) / T(L). E(L) = 1 + sum_{k<L} prod_{i<=k} a_i, a_i the rate at which draft position i is accepted when
+// the earlier ones are (decayed counts; a position not reached yet takes the rate of the one before it, so that a long
+// accepted draft can grow past the lengths tried so far). T(L) is a + b L for drafted lengths, fitted to the measured
+// step times, and the measured time without a draft for L = 0; the slope is shrunk to a prior (a verification batch
+// that is memory bound costs little more per token) until the measured lengths span enough to fit it. A different
+// length is taken only when it is expected 3% faster. While drafting is off, the acceptance is probed for probe_steps
+// steps every probe_every steps. Replays after a checkpoint restore are not tracked.
+struct server_spec_adaptive {
+    static constexpr double decay       = 0.97;   // per verified step: a half-life of ~23 steps
+    static constexpr double t_alpha     = 0.2;    // EMA weight of a new step time
+    static constexpr int    probe_every = 24;
+    static constexpr int    probe_steps = 3;
+
+    // prior of the step time relative to a step without a draft: a draft decode, and a verification batch that grows
+    // little with L (memory bound); the measurements replace it
+    static constexpr double prior_a     = 1.2;
+    static constexpr double prior_b     = 0.02;
+    static constexpr double prior_rate  = 0.6;    // acceptance rate of the first draft position before any data
+    static constexpr double rate_weight = 2.0;    // pseudo-counts of the rate a position takes from the one before
+    static constexpr int    fit_span    = 4;      // measured lengths spanning at least this fit the slope alone
+
+    int n_min   = 1;
+    int n_max   = 0;
+    int n_cur   = 0;
+    int n_probe = 0;
+
+    int steps_no_draft = 0;
+    int probe_left     = 0;
+
+    std::vector<double> drafted;   // draft position i: times reached, decayed
+    std::vector<double> accepted;  // draft position i: times accepted, decayed
+    std::vector<double> t_step;    // length L: EMA of the step time in us, 0 until measured
+    std::vector<int>    n_timed;   // length L: timed steps
+    std::vector<int>    n_used;    // length L: steps of the current task
+
+    bool    timed   = false;       // some length is measured
+    int64_t t_begin = -1;          // start of the tracked step, -1: none
+    int     L_prev  = -1;          // the first step after a change of length rebuilds graphs: not timed
+
+    double fit_a = 0.0, fit_b = 0.0; // T(L) = fit_a + fit_b L for L >= 1, valid while fit_ok
+    bool   fit_ok = false;
+
+    void init(int n_min_, int n_max_) {
+        n_max   = n_max_;
+        n_min   = std::clamp(n_min_, 1, n_max);
+        n_cur   = n_max;
+        n_probe = std::clamp(2, n_min, n_max);
+
+        drafted.assign(n_max, 0.0);
+        accepted.assign(n_max, 0.0);
+        t_step.assign(n_max + 1, 0.0);
+        n_timed.assign(n_max + 1, 0);
+        n_used.assign(n_max + 1, 0);
+        n_cur = best_length();
+    }
+
+    // a new task keeps half of the acceptance statistics of the previous one
+    void new_task() {
+        for (int i = 0; i < n_max; ++i) {
+            drafted[i]  *= 0.5;
+            accepted[i] *= 0.5;
+        }
+        std::fill(n_used.begin(), n_used.end(), 0);
+        t_begin = -1;
+        L_prev  = -1;
+    }
+
+    std::string summary() const {
+        std::string s;
+        for (int L = 0; L <= n_max; ++L) {
+            if (n_used[L] > 0) {
+                s += string_format(" %d:%d (%.1f ms, E %.2f)", L, n_used[L], step_time(L)/1000.0, expected_tokens(L));
+            }
+        }
+        return s;
+    }
+
+    static double rel_cost(int L) {
+        return L == 0 ? 1.0 : prior_a + prior_b*L;
+    }
+
+    double expected_tokens(int L) const {
+        double e    = 1.0;
+        double p    = 1.0;
+        double rate = prior_rate;
+        for (int i = 0; i < L; ++i) {
+            rate = (accepted[i] + rate_weight*rate)/(drafted[i] + rate_weight);
+            p *= rate;
+            e += p;
+        }
+        return e;
+    }
+
+    // the line through the measured drafted lengths (weighted by their timed steps): its slope alone when they span
+    // fit_span lengths, else the prior slope scaled to their level
+    void refit() {
+        double sw = 0.0, sl = 0.0, st = 0.0;
+        int    l_lo = n_max + 1, l_hi = 0;
+        for (int L = 1; L <= n_max; ++L) {
+            if (t_step[L] > 0.0) {
+                const double w = std::min(n_timed[L], 8);
+                sw += w; sl += w*L; st += w*t_step[L];
+                l_lo = std::min(l_lo, L);
+                l_hi = std::max(l_hi, L);
+            }
+        }
+        fit_ok = sw > 0.0;
+        if (!fit_ok) {
+            return;
+        }
+        const double l_mean = sl/sw, t_mean = st/sw;
+        double b = t_mean*prior_b/(prior_a + prior_b*l_mean);
+        if (l_hi - l_lo >= fit_span) {
+            double sll = 0.0, slt = 0.0;
+            for (int L = 1; L <= n_max; ++L) {
+                if (t_step[L] > 0.0) {
+                    const double w = std::min(n_timed[L], 8);
+                    sll += w*(L - l_mean)*(L - l_mean);
+                    slt += w*(L - l_mean)*(t_step[L] - t_mean);
+                }
+            }
+            b = std::max(0.0, slt/sll);
+        }
+        fit_b = b;
+        fit_a = t_mean - b*l_mean;
+    }
+
+    double step_time(int L) const {
+        if (t_step[L] > 0.0 && (L == 0 || !fit_ok)) {
+            return t_step[L];
+        }
+        if (L > 0 && fit_ok) {
+            return fit_a + fit_b*L;
+        }
+        // no measurement for this kind of step: the other kind, scaled by the prior
+        if (L == 0 && fit_ok) {
+            return (fit_a + fit_b)/rel_cost(1);
+        }
+        if (L > 0 && t_step[0] > 0.0) {
+            return t_step[0]*rel_cost(L);
+        }
+        return rel_cost(L);
+    }
+
+    int best_length() const {
+        int    best   = n_cur;
+        double s_best = expected_tokens(n_cur)/step_time(n_cur);
+        for (int L = 0; L <= n_max; L = L == 0 ? n_min : L + 1) {
+            const double s = expected_tokens(L)/step_time(L);
+            if (s > s_best*1.03) {
+                best   = L;
+                s_best = s;
+            }
+        }
+        return best;
+    }
+
+    int choose() {
+        if (probe_left > 0) {
+            probe_left--;
+            return n_probe;
+        }
+
+        n_cur = best_length();
+
+        if (n_cur > 0) {
+            steps_no_draft = 0;
+        } else if (++steps_no_draft >= probe_every) {
+            // several steps, so that the ones after the first are timed
+            steps_no_draft = 0;
+            probe_left     = probe_steps - 1;
+            return n_probe;
+        }
+
+        return n_cur;
+    }
+
+    void begin(int64_t t_us) {
+        t_begin = t_us;
+    }
+
+    // the state of choose(): a step drafted by another drafter restores the one before its choice
+    struct choice {
+        int n_cur          = 0;
+        int probe_left     = 0;
+        int steps_no_draft = 0;
+    };
+
+    choice saved() const {
+        return { n_cur, probe_left, steps_no_draft };
+    }
+
+    void restore(const choice & c) {
+        n_cur          = c.n_cur;
+        probe_left     = c.probe_left;
+        steps_no_draft = c.steps_no_draft;
+    }
+
+    // the tracked step was not this drafter's: not counted, and the next step (which may rebuild graphs) not timed
+    void cancel() {
+        t_begin = -1;
+        L_prev  = -1;
+    }
+
+    // the tracked step verified L drafted tokens (0: no draft) and accepted n_acc of them
+    void end(int64_t t_us, int L, int n_acc) {
+        if (t_begin < 0) {
+            return;
+        }
+        L = std::min(L, n_max);
+
+        if (L == L_prev) {
+            // a step slower than 1.5x the estimate (a prompt cache save, a graph rebuild) counts as 1.5x
+            const double t = timed ? std::min((double) (t_us - t_begin), 1.5*step_time(L)) : (double) (t_us - t_begin);
+            t_step[L] = t_step[L] > 0.0 ? (1.0 - t_alpha)*t_step[L] + t_alpha*t : t;
+            n_timed[L]++;
+            timed     = true;
+            refit();
+        }
+        n_used[L]++;
+        t_begin = -1;
+        L_prev  = L;
+
+        if (L == 0) {
+            return;
+        }
+        for (int i = 0; i < n_max; ++i) {
+            drafted[i]  *= decay;
+            accepted[i] *= decay;
+        }
+        for (int i = 0; i < L && i <= n_acc; ++i) {
+            drafted[i] += 1.0;
+            if (i < n_acc) {
+                accepted[i] += 1.0;
+            }
+        }
+    }
+};
+
 struct server_slot {
     int id;
 
@@ -308,6 +548,43 @@ struct server_slot {
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
+    server_spec_adaptive spec_adapt; // --spec-draft-adaptive
+    bool spec_adaptive = false;
+    server_spec_adaptive::choice spec_adapt_choice; // before the choice of the current step
+
+    // --spec-draft-adaptive with n-gram drafters: their drafts take the lead and are limited to spec_ngram_cap tokens,
+    // doubled after a whole acceptance and halved below half of it, between 4 and spec_ngram_cap_max
+    static constexpr int spec_ngram_cap_min  = 4;
+    static constexpr int spec_ngram_cap_init = 8;
+    int  spec_ngram_cap     = 0;
+    int  spec_ngram_cap_max = 0;
+    bool spec_draft_ngram   = false; // the current draft is an n-gram drafter's
+    int  spec_ngram_steps   = 0;     // n-gram drafts of the task, their tokens and the accepted ones
+    int  spec_ngram_drafted = 0;
+    int  spec_ngram_accepted = 0;
+
+    // the end of a step that verified a draft: a model draft goes into the length statistics, an n-gram one sets the cap
+    void spec_adapt_verified(int64_t t_us, int n_draft, int n_acc) {
+        // (a replay verifies the accepted part of a draft again)
+        if (!spec_adaptive || spec_is_replay) {
+            return;
+        }
+        if (!spec_draft_ngram) {
+            spec_adapt.end(t_us, n_draft, n_acc);
+            return;
+        }
+        spec_adapt.cancel();
+        spec_ngram_steps++;
+        spec_ngram_drafted  += n_draft;
+        spec_ngram_accepted += n_acc;
+        // the model drafter's choice of this step was not used
+        spec_adapt.restore(spec_adapt_choice);
+        if (n_acc == n_draft) {
+            spec_ngram_cap = std::min(2*spec_ngram_cap, spec_ngram_cap_max);
+        } else if (2*n_acc < n_draft) {
+            spec_ngram_cap = std::min(std::max(spec_ngram_cap/2, spec_ngram_cap_min), spec_ngram_cap_max);
+        }
+    }
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
@@ -834,6 +1111,13 @@ struct server_slot {
                     draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
             SLT_TRC(*this,
                     "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
+            if (spec_adaptive) {
+                SLT_INF(*this, "adaptive draft length, steps per length:%s\n", spec_adapt.summary().c_str());
+                if (spec_ngram_steps > 0) {
+                    SLT_INF(*this, "n-gram drafts: %d steps, %d/%d tokens accepted, limit %d\n",
+                            spec_ngram_steps, spec_ngram_accepted, spec_ngram_drafted, spec_ngram_cap);
+                }
+            }
         }
 
         common_speculative_print_stats(spec);
@@ -1557,6 +1841,11 @@ private:
             return false;
         }
 
+        // one slot: the step time of a batch of several slots is not the time of one slot's draft length
+        if (spec && params_base.speculative.draft.adaptive && params_base.n_parallel > 1) {
+            SRV_WRN("%s", "--spec-draft-adaptive needs one slot (-np 1), the draft length stays fixed\n");
+        }
+
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];
 
@@ -1566,6 +1855,18 @@ private:
             slot.mem.init(ctx_tgt, ctx_dft);
             slot.spec    = spec.get();
             slot.n_ctx   = n_ctx_slot();
+
+            slot.spec_adaptive = spec && params_base.speculative.draft.adaptive && params_base.n_parallel == 1 &&
+                                 common_speculative_n_max_of(spec.get(), false) > 0;
+            if (slot.spec_adaptive) {
+                slot.spec_adapt.init(params_base.speculative.draft.n_min, common_speculative_n_max_of(spec.get(), false));
+                // n-gram drafts within the recurrent snapshots, so that a partly accepted one needs no checkpoint
+                slot.spec_ngram_cap_max = common_speculative_n_max_of(spec.get(), true);
+                if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+                    slot.spec_ngram_cap_max = std::min(slot.spec_ngram_cap_max, (int) llama_n_rs_seq(ctx_tgt));
+                }
+                slot.spec_ngram_cap = std::min(server_slot::spec_ngram_cap_init, slot.spec_ngram_cap_max);
+            }
 
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
@@ -2079,6 +2380,9 @@ private:
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
             }
 
+            // a grammar checks each backend-sampled token, a rejected one is sampled again from the raw logits
+            llama_set_sampler_raw_logits(ctx_tgt, slot.id, use_backend_sampling && common_sampler_has_grammar(slot.smpl.get()));
+
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
             SLT_TRC(slot, "sampler params: \n%s\n", task.params.sampling.print().c_str());
 
@@ -2096,6 +2400,13 @@ private:
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
+
+        if (slot.spec_adaptive) {
+            slot.spec_adapt.new_task();
+            slot.spec_ngram_steps    = 0;
+            slot.spec_ngram_drafted  = 0;
+            slot.spec_ngram_accepted = 0;
+        }
 
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -3861,9 +4172,18 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                int n_draft_max   = slot.get_n_draft_max();
+                int n_draft_ngram = -1;
+                if (slot.spec_adaptive && slot.spec_draft.empty()) {
+                    if (n_draft_max > 0) {
+                        n_draft_ngram          = std::min(n_draft_max, slot.spec_ngram_cap);
+                        slot.spec_adapt_choice = slot.spec_adapt.saved();
+                        n_draft_max            = std::min(n_draft_max, slot.spec_adapt.choose());
+                    }
+                    slot.spec_adapt.begin(ggml_time_us());
+                }
 
-                if (n_draft_max > 0) {
+                if (n_draft_max > 0 || n_draft_ngram > 0) {
                     GGML_ASSERT(slot.can_speculate());
 
                     // stale candidates: a replay never reads them, a new draft refills them
@@ -3891,15 +4211,19 @@ private:
                         const bool spec_reject = slot.use_spec_rejection();
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
-                            /* .drafting = */ true,
-                            /* .n_max    = */ n_draft_max,
-                            /* .pos0     = */ slot.prompt.tokens.pos_next(),
-                            /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
-                            /* .result   = */ &slot.spec_draft,
-                            /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
-                            /* .temp     = */ slot.task->params.sampling.temp,
-                            /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .drafting    = */ true,
+                            /* .n_max       = */ n_draft_max,
+                            /* .pos0        = */ slot.prompt.tokens.pos_next(),
+                            /* .id_last     = */ slot.sampled,
+                            /* .prompt      = */ &slot.spec_prompt,
+                            /* .result      = */ &slot.spec_draft,
+                            /* .result_q    = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                            /* .temp        = */ slot.task->params.sampling.temp,
+                            /* .seed        = */ slot.task->params.sampling.seed,
+                            /* .top_k       = */ slot.task->params.sampling.top_k,
+                            /* .top_p       = */ slot.task->params.sampling.top_p,
+                            /* .min_p       = */ slot.task->params.sampling.min_p,
+                            /* .n_max_ngram = */ n_draft_ngram,
                         };
 
                         drafting.push_back(&slot);
@@ -3921,6 +4245,7 @@ private:
             auto & ckpt  = slot.spec_ckpt;
 
             slot.stats.n_draft_tokens += draft.size();
+            slot.spec_draft_ngram = !draft.empty() && common_speculative_type_is_ngram(common_speculative_last_type(spec.get(), slot.id));
 
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -4301,6 +4626,10 @@ private:
                         metrics.add_prompt_cached(n_past);
 
                         slot.prompt.tokens.keep_first(n_past);
+
+                        if (slot.can_speculate()) {
+                            common_speculative_set_prompt_end(spec.get(), slot.id, input_tokens.pos_next());
+                        }
 
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
@@ -4862,6 +5191,10 @@ private:
             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
             const int64_t t_now = ggml_time_us();
 
+            if (slot.spec_adaptive) {
+                slot.spec_adapt.end(t_now, 0, 0);
+            }
+
             slot.stats.n_gen += 1;
 
             if (slot.stats.n_gen == 1) {
@@ -4949,6 +5282,8 @@ private:
                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                         }
 
+                        slot.spec_adapt_verified(ggml_time_us(), (int) n_draft, (int) accepted.size() - 1);
+
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
                         slot.spec_is_replay = true;
                         slot.spec_draft = std::move(accepted);
@@ -4977,6 +5312,8 @@ private:
                 }
 
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+
+                slot.spec_adapt_verified(ggml_time_us(), (int) n_draft, (int) accepted.size() - 1);
 
                 slot.spec_draft = std::move(accepted);
             }

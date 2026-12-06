@@ -1099,6 +1099,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "TOP_K_MASK",
+    "DFLASH_CONV",
+    "MOE_FETCH",
+    "RANGE_MASK",
+    "SSM_CONV_DIL",
 
     "UNARY",
 
@@ -1120,7 +1124,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1216,6 +1220,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+    "dflash_conv(x, dynamic, base)",
+    "moe_fetch(ids, map, free, srcs, dsts)",
+    "range_mask(ranges)",
+    "ssm_conv_dil(sx, c)",
 
     "unary(x)",
 
@@ -1237,7 +1245,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5825,6 +5833,36 @@ struct ggml_tensor * ggml_ssm_conv(
     return result;
 }
 
+// ggml_ssm_conv_dil
+
+struct ggml_tensor * ggml_ssm_conv_dil(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * sx,
+        struct ggml_tensor  * c,
+        int                   dilation) {
+    GGML_ASSERT(ggml_is_3d(sx));
+    GGML_ASSERT(ggml_is_matrix(c));
+    GGML_ASSERT(dilation >= 1);
+
+    const int64_t d_conv  = c->ne[0];
+    const int64_t d_inner = c->ne[1];
+    const int64_t n_t     = sx->ne[0] - (d_conv - 1)*dilation; // tokens per sequence
+    const int64_t n_s     = sx->ne[2];
+
+    GGML_ASSERT(sx->ne[1] == d_inner);
+    GGML_ASSERT(n_t >= 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_inner, n_t, n_s);
+
+    ggml_set_op_params_i32(result, 0, dilation);
+
+    result->op     = GGML_OP_SSM_CONV_DIL;
+    result->src[0] = sx;
+    result->src[1] = c;
+
+    return result;
+}
+
 // ggml_ssm_scan
 
 struct ggml_tensor * ggml_ssm_scan(
@@ -6872,6 +6910,102 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+// ggml_moe_fetch
+
+struct ggml_tensor * ggml_moe_fetch(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * map,
+        struct ggml_tensor  * free_slots,
+        struct ggml_tensor ** srcs,
+        struct ggml_tensor ** dsts,
+        int                   n) {
+    GGML_ASSERT(n >= 1 && n <= 3 && 3 + 2*n <= GGML_MAX_SRC);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && map->type == GGML_TYPE_I32 && free_slots->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(ids) && ggml_is_contiguous(map) && ggml_is_contiguous(free_slots));
+    const int64_t n_ids = ggml_nelements(ids);
+    GGML_ASSERT(n_ids > 0 && ggml_nelements(free_slots) >= n_ids);
+    for (int i = 0; i < n; ++i) {
+        const struct ggml_tensor * s = srcs[i];
+        const struct ggml_tensor * d = dsts[i];
+        GGML_ASSERT(s->type == d->type && s->ne[0] == d->ne[0] && s->ne[1] == d->ne[1] && s->nb[2] == d->nb[2]);
+        GGML_ASSERT(ggml_is_contiguous(s) && ggml_is_contiguous(d) && s->ne[3] == 1 && d->ne[3] == 1);
+        GGML_ASSERT(s->ne[2] == ggml_nelements(map));
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4*n_ids + 1);
+
+    ggml_set_op_params_i32(result, 0, n);
+
+    result->op     = GGML_OP_MOE_FETCH;
+    result->src[0] = ids;
+    result->src[1] = map;
+    result->src[2] = free_slots;
+    for (int i = 0; i < n; ++i) {
+        result->src[3 + i]     = srcs[i];
+        result->src[3 + n + i] = dsts[i];
+    }
+
+    return result;
+}
+
+// ggml_range_mask
+
+struct ggml_tensor * ggml_range_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * ranges,
+        int64_t               n_cols,
+        enum ggml_type        type) {
+    GGML_ASSERT(ranges->type == GGML_TYPE_I32 && ranges->ne[0] == 2 && ranges->ne[2] == 1 && ranges->ne[3] == 1);
+    GGML_ASSERT(ggml_is_contiguous(ranges));
+    GGML_ASSERT(type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, type, n_cols, ranges->ne[1]);
+
+    result->op     = GGML_OP_RANGE_MASK;
+    result->src[0] = ranges;
+
+    return result;
+}
+
+// ggml_dflash_conv
+
+struct ggml_tensor * ggml_dflash_conv(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * dynamic,
+        struct ggml_tensor  * base,
+        int                   side,
+        int                   n_blocks) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && dynamic->type == GGML_TYPE_F32 && base->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(dynamic) && ggml_is_contiguous(base));
+    GGML_ASSERT(side == 0 || side == 1);
+
+    const int64_t C = x->ne[0];
+    const int64_t T = x->ne[1];
+    const int64_t K = base->ne[1];
+
+    GGML_ASSERT(x->ne[2] == 1 && x->ne[3] == 1);
+    GGML_ASSERT(base->ne[0] == C && base->ne[2] == 2 && base->ne[3] == 1);
+    GGML_ASSERT(dynamic->ne[1] == T && dynamic->ne[2] == 1 && dynamic->ne[3] == 1);
+    GGML_ASSERT(K > 0 && dynamic->ne[0] % (2 * K) == 0);
+    const int64_t G = dynamic->ne[0] / (2 * K);
+    GGML_ASSERT(G > 0 && C % G == 0);
+    GGML_ASSERT(n_blocks > 0 && T % n_blocks == 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T);
+
+    const int32_t params[] = { side, n_blocks };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_DFLASH_CONV;
+    result->src[0] = x;
+    result->src[1] = dynamic;
+    result->src[2] = base;
 
     return result;
 }

@@ -1,0 +1,222 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+#include "types.glsl"
+
+// topk_nary_search.comp over EPT values per invocation: a workgroup reduces BLOCK_SIZE * EPT values to the top k (k > 1) in
+// one pass. The narrow search keeps k of at most BLOCK_SIZE values per pass, so a large k (the 512 pools of the qwen4exp
+// QSA) only halves the candidates per pass; this one cuts them by EPT * BLOCK_SIZE / k.
+layout(constant_id = 0) const int BLOCK_SIZE = 1024;
+layout(constant_id = 1) const int SUBGROUP_SIZE = 32;
+layout(constant_id = 2) const int SUBGROUP_SIZE_LOG2 = 5;
+layout(constant_id = 3) const int EPT = 4;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+layout (binding = 0) readonly buffer S {ivec2 data_s[];};
+layout (binding = 1) writeonly buffer D {int data_d[];};
+layout (binding = 1) writeonly buffer T {ivec2 data_t[];};
+
+layout (push_constant) uniform parameter {
+    uint orig_ncols;
+    uint ncols_input;
+    uint ncols_output;
+    uint k;
+    uint nrows;
+    uint first_pass;
+    uint last_pass;
+} p;
+
+// pairs of (gid, value), the compacted top k at the start once selected
+shared ivec2 dst_row[BLOCK_SIZE * EPT];
+
+shared uint counts[SUBGROUP_SIZE];
+shared int  sh_min_idx;
+shared uint sh_total;
+shared uint offset_partials[BLOCK_SIZE / SUBGROUP_SIZE];
+shared uint eq_min_partials[BLOCK_SIZE / SUBGROUP_SIZE];
+shared uint sh_base[2];
+
+uint f2ui(float x) {
+    uint y = floatBitsToUint(x);
+    if ((y & 0x80000000) != 0) {
+        y ^= ~0;
+    } else {
+        y |= 0x80000000;
+    }
+    return y;
+}
+
+void topk(const uint row) {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint wg0  = gl_WorkGroupID.x * uint(BLOCK_SIZE * EPT);
+    // the values of this workgroup, the rest of dst_row is padding: excluded from the search and the output
+    const uint n_valid = min(uint(BLOCK_SIZE * EPT), p.ncols_input - min(p.ncols_input, wg0));
+
+    [[unroll]] for (int e = 0; e < EPT; ++e) {
+        const uint i = tid + uint(e * BLOCK_SIZE);
+        if (i < n_valid) {
+            const uint off = row * p.ncols_input + wg0 + i;
+            if (p.first_pass != 0) {
+                float a = float(data_a[off]);
+                if (isnan(a)) {
+                    a = uintBitsToFloat(0xFF800000);   // NaN ranks lowest, like -inf
+                }
+                dst_row[i] = ivec2(wg0 + i, floatBitsToInt(a));
+            } else {
+                dst_row[i] = data_s[off];
+            }
+        } else {
+            dst_row[i] = ivec2(p.orig_ncols, 0xFF800000);
+        }
+    }
+
+    // the values of this invocation, as order-preserving uints
+    uint fv[EPT];
+    [[unroll]] for (int e = 0; e < EPT; ++e) {
+        const uint i = tid + uint(e * BLOCK_SIZE);
+        fv[e] = i < n_valid ? f2ui(intBitsToFloat(dst_row[i].y)) : 0u;
+    }
+
+    const uint limit = min(p.k, n_valid);
+
+    // N-ary search for the limit-th largest value, see topk_nary_search.comp
+    int  shift = 32 - SUBGROUP_SIZE_LOG2;
+    uint mask  = ((1u << SUBGROUP_SIZE_LOG2) - 1u) << shift;
+    uint range_min = 0;
+    uint range_max = 0xFFFFFFFF;
+    uint total = 0;
+
+    while (mask != 0) {
+        barrier();
+        if (tid < SUBGROUP_SIZE) {
+            counts[tid] = 0;
+        }
+        barrier();
+        [[unroll]] for (int e = 0; e < EPT; ++e) {
+            const uint i = tid + uint(e * BLOCK_SIZE);
+            if (i < n_valid && fv[e] >= range_min && (fv[e] < range_max || range_max == 0xFFFFFFFF)) {
+                atomicAdd(counts[(fv[e] & mask) >> shift], 1);
+            }
+        }
+        barrier();
+
+        if (tid < SUBGROUP_SIZE) {
+            uint partial_sum = counts[SUBGROUP_SIZE - 1 - tid];
+            partial_sum = subgroupInclusiveAdd(partial_sum) + total;
+            uint t = subgroupBallotFindLSB(subgroupBallot(partial_sum >= limit));
+            if (tid == t) {
+                sh_min_idx = int(SUBGROUP_SIZE - 1 - t);
+                sh_total = partial_sum;
+            }
+        }
+        barrier();
+        const int min_idx = sh_min_idx;
+        total = sh_total;
+
+        range_min = range_min + (uint(min_idx) << shift);
+        range_max = range_min + (1u << shift);
+        if (range_max < range_min) {
+            range_max = 0xFFFFFFFF;
+        }
+
+        if (total == limit) {
+            break;
+        }
+        total -= counts[min_idx];
+        mask >>= SUBGROUP_SIZE_LOG2;
+        shift -= SUBGROUP_SIZE_LOG2;
+        if (shift < 0) {
+            shift = 0;
+        }
+    }
+
+    // keep the values above range_min, then as many equal to it as fit; the pairs are in registers, so the compaction
+    // can overwrite dst_row
+    ivec2 v[EPT];
+    [[unroll]] for (int e = 0; e < EPT; ++e) {
+        v[e] = dst_row[tid + uint(e * BLOCK_SIZE)];
+    }
+    if (tid == 0) {
+        sh_base[0] = 0;   // values above range_min stored so far
+        sh_base[1] = 0;   // values equal to it
+    }
+    barrier();
+    // the values above range_min take the first slots, those equal to it follow: count the former first
+    uint n_top = 0;
+    [[unroll]] for (int e = 0; e < EPT; ++e) {
+        const uint i = tid + uint(e * BLOCK_SIZE);
+        n_top += (i < n_valid && fv[e] > range_min) ? 1u : 0u;
+    }
+    n_top = subgroupAdd(n_top);
+    if (gl_SubgroupInvocationID == 0) {
+        atomicAdd(sh_base[1], n_top);
+    }
+    barrier();
+    const uint eq_base = sh_base[1];
+    barrier();
+    if (tid == 0) {
+        sh_base[1] = 0;
+    }
+
+    [[unroll]] for (int e = 0; e < EPT; ++e) {
+        const uint i = tid + uint(e * BLOCK_SIZE);
+        const bool top    = i < n_valid && fv[e] >  range_min;
+        const bool eq_min = i < n_valid && fv[e] == range_min;
+        const uvec4 b_top = subgroupBallot(top);
+        const uvec4 b_eq  = subgroupBallot(eq_min);
+        if ((tid % SUBGROUP_SIZE) == 0) {
+            offset_partials[tid / SUBGROUP_SIZE] = subgroupBallotBitCount(b_top);
+            eq_min_partials[tid / SUBGROUP_SIZE] = subgroupBallotBitCount(b_eq);
+        }
+        barrier();
+        uint out_idx = sh_base[0];
+        uint eq_idx  = eq_base + sh_base[1];
+        uint sum_top = 0;
+        uint sum_eq  = 0;
+        [[unroll]] for (int s = 0; s < BLOCK_SIZE / SUBGROUP_SIZE; ++s) {
+            if (s < int(tid / SUBGROUP_SIZE)) {
+                out_idx += offset_partials[s];
+                eq_idx  += eq_min_partials[s];
+            }
+            sum_top += offset_partials[s];
+            sum_eq  += eq_min_partials[s];
+        }
+        out_idx += subgroupBallotExclusiveBitCount(b_top);
+        eq_idx  += subgroupBallotExclusiveBitCount(b_eq);
+        if (top) {
+            dst_row[out_idx] = v[e];
+        }
+        if (eq_min && eq_idx < limit) {
+            dst_row[eq_idx] = v[e];
+        }
+        barrier();
+        if (tid == 0) {
+            sh_base[0] += sum_top;
+            sh_base[1] += sum_eq;
+        }
+        barrier();
+    }
+
+    for (uint i = tid; i < limit; i += uint(BLOCK_SIZE)) {
+        if (p.last_pass != 0) {
+            data_d[row * p.k + i] = dst_row[i].x;
+        } else if (gl_WorkGroupID.x * p.k + i < p.ncols_output) {
+            data_t[row * p.ncols_output + gl_WorkGroupID.x * p.k + i] = dst_row[i];
+        }
+    }
+}
+
+void main() {
+    uint row = gl_WorkGroupID.y;
+    while (row < p.nrows) {
+        topk(row);
+        row += gl_WorkGroupSize.y * gl_NumWorkGroups.y;
+        barrier();
+    }
+}

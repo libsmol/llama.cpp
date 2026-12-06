@@ -37,6 +37,11 @@ layout (push_constant) uniform parameter
     uint ne12;
     uint broadcast2;
     uint broadcast3;
+    // MAT_VEC_FUSION_FLAGS_SCALE_SILU
+    float fuse_scale;
+    float fuse_bias;
+    uint fuse_rows;
+    uint fuse_stride;
 #endif
 } p;
 
@@ -98,6 +103,14 @@ layout (constant_id = 2) const uint NUM_COLS = 1;
 #else
 #define WEIGHT_SCALE_INDEX(row) (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC) != 0) ? (row) : 0u)
 #endif
+#ifndef MUL_MAT_ID
+// silu(v * fuse_scale + fuse_bias) of the stored result v, as scale.comp and the SILU of unary.comp compute it
+#define STORE_SCALE_SILU(j, row, v) \
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE_SILU) != 0 && (row) < p.fuse_rows) { \
+        const float sv_ = float(v) * p.fuse_scale + p.fuse_bias; \
+        data_fuse1_w[(j) * p.fuse_stride + (row)] = D_TYPE(sv_ / (1.0f + exp(-sv_))); \
+    }
+#endif
 #define APPLY_WEIGHT_SCALE(acc, row) \
     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE) != 0) { \
         (acc) *= FLOAT_TYPE(data_fuse0[WEIGHT_SCALE_INDEX(row)]); \
@@ -139,6 +152,9 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
                 }
 #endif
                 data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+#ifndef MUL_MAT_ID
+                STORE_SCALE_SILU(j, first_row + n, D_TYPE(temp[j][n]))
+#endif
             }
         }
     }
@@ -198,6 +214,9 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                 }
 #endif
                 data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+#ifndef MUL_MAT_ID
+                STORE_SCALE_SILU(j, first_row + n, D_TYPE(temp[j][n]))
+#endif
             }
         }
     }
@@ -247,6 +266,9 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                 }
 #endif
                 data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(tmpsh[j][n][0]);
+#ifndef MUL_MAT_ID
+                STORE_SCALE_SILU(j, first_row + n, D_TYPE(tmpsh[j][n][0]))
+#endif
             }
         }
     }

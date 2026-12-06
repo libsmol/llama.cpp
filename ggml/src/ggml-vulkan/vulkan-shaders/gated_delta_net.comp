@@ -9,6 +9,8 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #endif
 
+#include "utils.glsl"   // log1p: the gates by the expressions of the softplus op (unary.comp)
+
 // Caller guarantees valid spec constants: S_V % COLS_PER_WG == 0 and S_V % LANES_PER_COLUMN == 0,
 // so no bounds checking is needed.
 layout(constant_id = 0) const uint S_V = 128;
@@ -17,9 +19,20 @@ layout(constant_id = 2) const uint SUBGROUP_SIZE = 32;
 layout(constant_id = 3) const uint LANES_PER_COLUMN = 32;
 layout(constant_id = 4) const bool PACKED_ROWS = false;
 layout(constant_id = 5) const uint REPLAY = 0;
+// subgroups per workgroup: they cover adjacent columns of one head and share the staged token inputs
+layout(constant_id = 6) const uint NSG = 1;
+layout(constant_id = 7) const uint WG_SIZE = 32;   // SUBGROUP_SIZE * NSG
+// the inputs of CT tokens (k, q, v of the workgroup's columns, the gates) are staged in shared memory at once, so that
+// the sequential scan waits for one round of loads per CT tokens instead of one per token; CT <= WG_SIZE (thread t
+// loads the gates of token t of a chunk)
+layout(constant_id = 8) const uint CT = 16;
 
-const uint COLS_PER_WG = SUBGROUP_SIZE / LANES_PER_COLUMN;
+const uint COLS_PER_WG = SUBGROUP_SIZE / LANES_PER_COLUMN;   // per subgroup
 const uint ROWS_PER_LANE = S_V / LANES_PER_COLUMN;
+const uint WCOLS = COLS_PER_WG * NSG;                         // per workgroup
+// staging loads per thread: all are issued before any is stored
+const uint NL_K = (CT * S_V + WG_SIZE - 1) / WG_SIZE;
+const uint NL_V = (CT * WCOLS + WG_SIZE - 1) / WG_SIZE;
 
 uint row_index(uint r, uint lane) {
     // Keep four adjacent rows together in each lane.
@@ -29,7 +42,7 @@ uint row_index(uint r, uint lane) {
     return r * LANES_PER_COLUMN + lane;
 }
 
-layout(local_size_x_id = 2, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x_id = 7, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Parameters {
     uint H;
@@ -47,7 +60,17 @@ layout(push_constant) uniform Parameters {
     uint spk1, spk2, spk3;
     uint spv1, spv2, spv3;
     uint spg1, spg2, spg3;
+    uint flags;   // GDN_FLAG_*: the parts of the graph done here (ggml_vk_find_gdn_fusions)
 };
+
+// g and beta hold the alpha and beta projections: the gates by the expressions of the add, softplus, mul and sigmoid ops
+// they replace, with dt and a per head (bindings 15, 16); scalar gate only
+#define GDN_FLAG_GATES   1u
+// the state output (K == 1) goes to binding 11, the recurrent cache rows of the ubatch, instead of dst
+#define GDN_FLAG_STATE   2u
+// replay: the k, v, gate and beta of the first min(n_tokens, n_pend) tokens go to the pending rows of the ubatch (bindings
+// 12, 13, 14: rows of [S_V, H_k, n_pend], [S_V, H, n_pend] and [1, H, 2 n_pend]); scalar gate only
+#define GDN_FLAG_STORE   4u
 
 layout(binding = 0) readonly  buffer QBuf     { FLOAT_TYPE data_q[];     };
 layout(binding = 1) readonly  buffer KBuf     { FLOAT_TYPE data_k[];     };
@@ -63,12 +86,35 @@ layout(binding = 8)  readonly buffer PVBuf    { FLOAT_TYPE data_pv[];    };
 layout(binding = 9)  readonly buffer PGBBuf   { FLOAT_TYPE data_pgb[];   };
 layout(binding = 10) readonly buffer NRepBuf  { int        data_n_rep[]; };
 
+// fused parts (flags)
+layout(binding = 11) writeonly buffer SOutBuf { FLOAT_TYPE data_sout[]; };
+layout(binding = 12) writeonly buffer SKBuf   { FLOAT_TYPE data_sk[];   };
+layout(binding = 13) writeonly buffer SVBuf   { FLOAT_TYPE data_sv[];   };
+layout(binding = 14) writeonly buffer SGBBuf  { FLOAT_TYPE data_sgb[];  };
+layout(binding = 15) readonly  buffer DtBuf   { FLOAT_TYPE data_dt[];   };
+layout(binding = 16) readonly  buffer ABuf    { FLOAT_TYPE data_a[];    };
+
+float gdn_gate(const float g, const float dt, const float a) {
+    const float x = g + dt;
+    return ((x > 20.0f) ? x : log1p(exp(x))) * a;
+}
+
+float gdn_beta(const float b) {
+    return 1.0f / (1.0f + exp(-b));
+}
+
+shared FLOAT_TYPE sh_k[CT * S_V];
+shared FLOAT_TYPE sh_q[CT * S_V];
+shared FLOAT_TYPE sh_v[CT * WCOLS];
+shared FLOAT_TYPE sh_g[CT];   // exp of the scalar gate (KDA: unused)
+shared FLOAT_TYPE sh_b[CT];
+
 #if !USE_SUBGROUP_ADD && !USE_SUBGROUP_CLUSTERED
-shared FLOAT_TYPE temp[SUBGROUP_SIZE];
+shared FLOAT_TYPE temp[WG_SIZE];
 
 // This does a reduction across groups of LANES_PER_COLUMN
 FLOAT_TYPE reduce_add_shmem(FLOAT_TYPE partial) {
-    const uint lane = gl_SubgroupInvocationID;
+    const uint lane = gl_LocalInvocationID.x;
     temp[lane] = partial;
     barrier();
     [[unroll]] for (uint s = LANES_PER_COLUMN / 2u; s > 0; s >>= 1u) {
@@ -116,8 +162,11 @@ FLOAT_TYPE reduce_partial(FLOAT_TYPE partial) {
 void main() {
     const uint head_id = gl_WorkGroupID.x;
     const uint seq_id = gl_WorkGroupID.y;
-    const uint lane = gl_SubgroupInvocationID % LANES_PER_COLUMN;
-    const uint col = gl_WorkGroupID.z * COLS_PER_WG + (gl_SubgroupInvocationID / LANES_PER_COLUMN);
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint lane = (tid % SUBGROUP_SIZE) % LANES_PER_COLUMN;
+    const uint wcol = (tid / SUBGROUP_SIZE) * COLS_PER_WG + (tid % SUBGROUP_SIZE) / LANES_PER_COLUMN;   // column in the workgroup
+    const uint col0 = gl_WorkGroupID.z * WCOLS;
+    const uint col  = col0 + wcol;
 
     const uint iq1 = head_id % neq1;
     const uint iq3 = seq_id / rq3;
@@ -129,6 +178,14 @@ void main() {
     const uint state_out_base      = (seq_id * H + head_id) * state_size;
     const uint state_size_per_snap = state_size * H * n_seqs;
 
+    const bool gates_raw = (flags & GDN_FLAG_GATES) != 0u;
+    const bool state_ext = (flags & GDN_FLAG_STATE) != 0u;
+    // the stored tokens: k by one workgroup per k head, v by each workgroup for its columns, the gates by one per head
+    const bool store     = (flags & GDN_FLAG_STORE) != 0u;
+    const uint n_st      = store ? min(n_tokens, n_pend) : 0u;
+    const bool store_k   = store && gl_WorkGroupID.z == 0u && head_id == iq1;
+    const bool store_g   = store && gl_WorkGroupID.z == 0u;
+
     FLOAT_TYPE s_shard[ROWS_PER_LANE];
     [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
         s_shard[r] = FLOAT_TYPE(data_state[state_in_base + col * S_V + row_index(r, lane)]);
@@ -137,48 +194,80 @@ void main() {
     if (REPLAY != 0) {
         const uint n_r = uint(clamp(data_n_rep[seq_id], 0, int(n_pend)));
 
-        for (uint t = 0; t < n_r; t++) {
-            const uint k_off = seq_id * spk3 + t * spk2 + iq1 * spk1;
-            const uint v_off = seq_id * spv3 + t * spv2 + head_id * spv1;
-            const uint g_off = seq_id * spg3 + t * spg2 + head_id * spg1;
-            const FLOAT_TYPE beta_val = FLOAT_TYPE(data_pgb[g_off + n_pend * spg2]);
-
-            FLOAT_TYPE k_reg[ROWS_PER_LANE];
-            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                k_reg[r] = FLOAT_TYPE(data_pk[k_off + row_index(r, lane)]);
+        for (uint t0 = 0; t0 < n_r; t0 += CT) {
+            const uint n = min(CT, n_r - t0);
+            FLOAT_TYPE lk[NL_K], lv[NL_V], lg = FLOAT_TYPE(0), lb = FLOAT_TYPE(0);
+            [[unroll]] for (uint j = 0; j < NL_K; j++) {
+                const uint i = tid + j * WG_SIZE;
+                lk[j] = i < n * S_V ? FLOAT_TYPE(data_pk[seq_id * spk3 + (t0 + i / S_V) * spk2 + iq1 * spk1 + i % S_V]) : FLOAT_TYPE(0);
             }
-
-            FLOAT_TYPE g_exp[ROWS_PER_LANE];
-            if (KDA == 0) {
-                const FLOAT_TYPE g_val = exp(FLOAT_TYPE(data_pgb[g_off]));
-                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                    g_exp[r] = g_val;
-                }
-            } else {
-                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                    g_exp[r] = exp(FLOAT_TYPE(data_pgb[g_off + row_index(r, lane)]));
+            [[unroll]] for (uint j = 0; j < NL_V; j++) {
+                const uint i = tid + j * WG_SIZE;
+                lv[j] = i < n * WCOLS ? FLOAT_TYPE(data_pv[seq_id * spv3 + (t0 + i / WCOLS) * spv2 + head_id * spv1 + col0 + i % WCOLS]) : FLOAT_TYPE(0);
+            }
+            if (tid < n) {
+                const uint g_off = seq_id * spg3 + (t0 + tid) * spg2 + head_id * spg1;
+                lb = FLOAT_TYPE(data_pgb[g_off + n_pend * spg2]);
+                if (KDA == 0) {
+                    lg = exp(FLOAT_TYPE(data_pgb[g_off]));
                 }
             }
-
-            const FLOAT_TYPE v_val = FLOAT_TYPE(data_pv[v_off + col]);
-
-            // same update as below, without the attention output
-            FLOAT_TYPE kv_shard = 0.0;
-            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                kv_shard += g_exp[r] * s_shard[r] * k_reg[r];
+            barrier();
+            [[unroll]] for (uint j = 0; j < NL_K; j++) {
+                if (tid + j * WG_SIZE < CT * S_V) {
+                    sh_k[tid + j * WG_SIZE] = lk[j];
+                }
             }
-            FLOAT_TYPE kv_col = reduce_partial(kv_shard);
+            [[unroll]] for (uint j = 0; j < NL_V; j++) {
+                if (tid + j * WG_SIZE < CT * WCOLS) {
+                    sh_v[tid + j * WG_SIZE] = lv[j];
+                }
+            }
+            if (tid < CT) {
+                sh_g[tid] = lg;
+                sh_b[tid] = lb;
+            }
+            barrier();
 
-            FLOAT_TYPE delta_col = (v_val - kv_col) * beta_val;
+            for (uint tt = 0; tt < n; tt++) {
+                const FLOAT_TYPE beta_val = sh_b[tt];
 
-            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                s_shard[r] = g_exp[r] * s_shard[r] + k_reg[r] * delta_col;
+                FLOAT_TYPE g_exp[ROWS_PER_LANE];
+                if (KDA == 0) {
+                    [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                        g_exp[r] = sh_g[tt];
+                    }
+                } else {
+                    const uint g_off = seq_id * spg3 + (t0 + tt) * spg2 + head_id * spg1;
+                    [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                        g_exp[r] = exp(FLOAT_TYPE(data_pgb[g_off + row_index(r, lane)]));
+                    }
+                }
+
+                const FLOAT_TYPE v_val = sh_v[tt * WCOLS + wcol];
+
+                // same update as below, without the attention output
+                FLOAT_TYPE kv_shard = 0.0;
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    kv_shard += g_exp[r] * s_shard[r] * sh_k[tt * S_V + row_index(r, lane)];
+                }
+                FLOAT_TYPE kv_col = reduce_partial(kv_shard);
+
+                FLOAT_TYPE delta_col = (v_val - kv_col) * beta_val;
+
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    s_shard[r] = g_exp[r] * s_shard[r] + sh_k[tt * S_V + row_index(r, lane)] * delta_col;
+                }
             }
         }
 
         if (keep != 0) {
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+                if (state_ext) {
+                    data_sout[state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+                } else {
+                    data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+                }
             }
         }
     }
@@ -188,64 +277,108 @@ void main() {
 
     uint attn_off = (seq_id * n_tokens * H + head_id) * S_V;
 
-    for (uint t = 0; t < n_tokens; t++) {
-        const uint q_off = iq3 * sq3 + t * sq2 + iq1 * sq1;
-        const uint k_off = iq3 * sk3 + t * sk2 + iq1 * sk1;
-        const uint v_off = seq_id * sv3 + t * sv2 + head_id * sv1;
-        const uint gb_off = seq_id * sb3 + t * sb2 + head_id * sb1;
-        const FLOAT_TYPE beta_val = FLOAT_TYPE(data_beta[gb_off]);
-
-        FLOAT_TYPE k_reg[ROWS_PER_LANE];
-        FLOAT_TYPE q_reg[ROWS_PER_LANE];
-        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            const uint i = row_index(r, lane);
-            k_reg[r] = FLOAT_TYPE(data_k[k_off + i]);
-            q_reg[r] = FLOAT_TYPE(data_q[q_off + i]);
-        }
-
-        FLOAT_TYPE g_exp[ROWS_PER_LANE];
-        if (KDA == 0) {
-            const FLOAT_TYPE g_val = exp(FLOAT_TYPE(data_g[gb_off]));
-            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                g_exp[r] = g_val;
-            }
-        } else {
-            const uint g_base = gb_off * S_V;
-            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                const uint i = row_index(r, lane);
-                g_exp[r] = exp(FLOAT_TYPE(data_g[g_base + i]));
+    for (uint t0 = 0; t0 < n_tokens; t0 += CT) {
+        const uint n = min(CT, n_tokens - t0);
+        FLOAT_TYPE lk[NL_K], lq[NL_K], lv[NL_V], lb = FLOAT_TYPE(0), lg = FLOAT_TYPE(0);
+        [[unroll]] for (uint j = 0; j < NL_K; j++) {
+            const uint i  = tid + j * WG_SIZE;
+            const uint t  = t0 + i / S_V;
+            const bool ok = i < n * S_V;
+            lk[j] = ok ? FLOAT_TYPE(data_k[iq3 * sk3 + t * sk2 + iq1 * sk1 + i % S_V]) : FLOAT_TYPE(0);
+            lq[j] = ok ? FLOAT_TYPE(data_q[iq3 * sq3 + t * sq2 + iq1 * sq1 + i % S_V]) : FLOAT_TYPE(0);
+            if (store_k && ok && t < n_st) {
+                data_sk[(seq_id * n_pend + t) * S_V * neq1 + iq1 * S_V + i % S_V] = lk[j];
             }
         }
-
-        const FLOAT_TYPE v_val = FLOAT_TYPE(data_v[v_off + col]);
-
-        FLOAT_TYPE kv_shard = 0.0;
-        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            kv_shard += g_exp[r] * s_shard[r] * k_reg[r];
+        [[unroll]] for (uint j = 0; j < NL_V; j++) {
+            const uint i = tid + j * WG_SIZE;
+            const uint t = t0 + i / WCOLS;
+            lv[j] = i < n * WCOLS ? FLOAT_TYPE(data_v[seq_id * sv3 + t * sv2 + head_id * sv1 + col0 + i % WCOLS]) : FLOAT_TYPE(0);
+            if (store && i < n * WCOLS && t < n_st) {
+                data_sv[(seq_id * n_pend + t) * S_V * H + head_id * S_V + col0 + i % WCOLS] = lv[j];
+            }
         }
-        FLOAT_TYPE kv_col = reduce_partial(kv_shard);
-
-        FLOAT_TYPE delta_col = (v_val - kv_col) * beta_val;
-
-        FLOAT_TYPE attn_partial = 0.0;
-        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            s_shard[r] = g_exp[r] * s_shard[r] + k_reg[r] * delta_col;
-            attn_partial += s_shard[r] * q_reg[r];
+        if (tid < n) {
+            const uint t      = t0 + tid;
+            const uint gb_off = seq_id * sb3 + t * sb2 + head_id * sb1;
+            const FLOAT_TYPE b_in = FLOAT_TYPE(data_beta[gb_off]);
+            lb = gates_raw ? FLOAT_TYPE(gdn_beta(float(b_in))) : b_in;
+            if (KDA == 0) {
+                FLOAT_TYPE g_in = FLOAT_TYPE(data_g[gb_off]);
+                if (gates_raw) {
+                    g_in = FLOAT_TYPE(gdn_gate(float(g_in), float(data_dt[head_id]), float(data_a[head_id])));
+                }
+                lg = exp(g_in);
+                if (store_g && t < n_st) {
+                    data_sgb[(seq_id * 2u * n_pend + t) * H + head_id]          = g_in;
+                    data_sgb[(seq_id * 2u * n_pend + n_pend + t) * H + head_id] = lb;
+                }
+            }
         }
-        FLOAT_TYPE attn_col = reduce_partial(attn_partial);
-
-        if (lane == 0) {
-            data_dst[attn_off + col] = attn_col * scale;
+        barrier();
+        [[unroll]] for (uint j = 0; j < NL_K; j++) {
+            if (tid + j * WG_SIZE < CT * S_V) {
+                sh_k[tid + j * WG_SIZE] = lk[j];
+                sh_q[tid + j * WG_SIZE] = lq[j];
+            }
         }
+        [[unroll]] for (uint j = 0; j < NL_V; j++) {
+            if (tid + j * WG_SIZE < CT * WCOLS) {
+                sh_v[tid + j * WG_SIZE] = lv[j];
+            }
+        }
+        if (tid < CT) {
+            sh_g[tid] = lg;
+            sh_b[tid] = lb;
+        }
+        barrier();
 
-        attn_off += S_V * H;
+        for (uint tt = 0; tt < n; tt++) {
+            const uint t = t0 + tt;
+            const FLOAT_TYPE beta_val = sh_b[tt];
 
-        if (K > 1u) {
-            const int target_slot = int(n_tokens) - 1 - int(t);
-            if (target_slot >= 0 && target_slot < int(K)) {
-                const uint slot_base = s_off + uint(target_slot) * state_size_per_snap + state_out_base;
+            FLOAT_TYPE g_exp[ROWS_PER_LANE];
+            if (KDA == 0) {
                 [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                    data_dst[slot_base + col * S_V + row_index(r, lane)] = s_shard[r];
+                    g_exp[r] = sh_g[tt];
+                }
+            } else {
+                const uint g_base = (seq_id * sb3 + t * sb2 + head_id * sb1) * S_V;
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    g_exp[r] = exp(FLOAT_TYPE(data_g[g_base + row_index(r, lane)]));
+                }
+            }
+
+            const FLOAT_TYPE v_val = sh_v[tt * WCOLS + wcol];
+
+            FLOAT_TYPE kv_shard = 0.0;
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                kv_shard += g_exp[r] * s_shard[r] * sh_k[tt * S_V + row_index(r, lane)];
+            }
+            FLOAT_TYPE kv_col = reduce_partial(kv_shard);
+
+            FLOAT_TYPE delta_col = (v_val - kv_col) * beta_val;
+
+            FLOAT_TYPE attn_partial = 0.0;
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                s_shard[r] = g_exp[r] * s_shard[r] + sh_k[tt * S_V + row_index(r, lane)] * delta_col;
+                attn_partial += s_shard[r] * sh_q[tt * S_V + row_index(r, lane)];
+            }
+            FLOAT_TYPE attn_col = reduce_partial(attn_partial);
+
+            if (lane == 0) {
+                data_dst[attn_off + col] = attn_col * scale;
+            }
+
+            attn_off += S_V * H;
+
+            if (K > 1u) {
+                const int target_slot = int(n_tokens) - 1 - int(t);
+                if (target_slot >= 0 && target_slot < int(K)) {
+                    const uint slot_base = s_off + uint(target_slot) * state_size_per_snap + state_out_base;
+                    [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                        data_dst[slot_base + col * S_V + row_index(r, lane)] = s_shard[r];
+                    }
                 }
             }
         }
@@ -254,7 +387,11 @@ void main() {
     // replay with keep: the state output is the state after the replay
     if (K == 1u && !(REPLAY != 0 && keep != 0)) {
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+            if (state_ext) {
+                data_sout[state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+            } else {
+                data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+            }
         }
     }
 }
